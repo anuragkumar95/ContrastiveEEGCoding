@@ -1,0 +1,64 @@
+# Stage 2: KUL (real two-talker mixtures; trained encoder is then used for TSE).
+# Same structure as config_contrastive_sparr.yaml; only the dataset-specific lines differ (map, hop, SNR, speaker rule, split).
+# Mixtures and swapped-attention trials are real: trial p (attend track1) and trial p+4 (attend track2) of every subject
+# share the mixture of part p. The split holds out whole parts: train 1,3,4 / val 2, no test.
+
+data:
+  map_csv: kul_trial_map.csv                # built by build_kul_map.py (EEG at 64 Hz, (64, T))
+  seg_s: 5.0
+  hop_s: 1.0                       # overlapping windows: only 4 parts / 12.8 h in total
+  delta_range: [1.0, 3.0]
+  n_time_negs: 3                   # three time-shifted (hard) negatives per anchor
+  use_mixture: true
+  snr_db: [0.0, 0.0]               # KUL talkers are presented at equal level -> fixed 0 dB mixture
+  require_diff_speaker: false              # not used: the interferer is the real partner track
+  eeg_norm: window
+  jitter: trial
+  split_by: stim                   # held-out trials, every subject in every split (split_by: subject = held-out subjects)
+  split_fracs: [0.75, 0.25, 0.0]     # 4 parts -> 3 / 1 / 0: no test split
+  split_seed: 2                    # picks part 2 as the validation part (seed 0 would pick part 4)
+  batch_size: 16
+  num_workers: 4
+
+model:
+  d: 256
+  d_c: 16
+  n_adcblocks: 6
+  audio_backbone: facebook/wav2vec2-base
+  freeze_audio: true
+  audio_layer: last4               # Defossez et al.: fixed mean of the last four wav2vec2 transformer layers
+  w_subj2: 1.0
+  subject_layer: true              # Defossez-style per-subject matrix after the patch encoder
+  subject_dim: 64                  # patch-encoder output width = size of the per-subject matrix
+  init_temp: 0.07
+
+optim:
+  lr: 0.0001
+  audio_lr_mult: 0.1
+  wd: 0.01
+  warmup_steps: 200
+  clip: 5.0
+  amp: fp16
+
+train:
+  epochs: 50
+  out_dir: ./runs/kul_5s_3negs_sub-mat           # new dir: architecture and audio layers changed, an old last.pt would not load
+  seed: 0
+  resume: true
+  max_steps_per_epoch: 0
+  val_max_batches: 0
+  eeg_embed_plot: true             # 2 fixed validation signals + their cosine to attended / interferer audio
+  pair_map_anchors: 16             # rows of the per-subject pair matrix
+  cos_sim_map: true                # cosine density plots + per-subject pair matrix
+  subject_map: true                # NxN pooled-EEG subject map
+  subject_map_n: 16
+  subject_map_windows: 2
+  cluster_plot: true               # t-SNE of pooled EEG embeddings labelled by subject / trial / stimulus
+  cluster_points: 800
+
+wandb:
+  enabled: true
+  project: eeg-contrastive
+  entity: null
+  name: kul_5s_3negs_last4_subjlayer
+  tags: [kul]

@@ -1,0 +1,35 @@
+__pycache__/
+*.pyc
+runs/
+slurm-*.out
+slurm-*.err
+*.pt
+*.pth
+*.ckpt
+*.npy
+*.npz
+
+# figures
+*.png
+*.jpg
+*.jpeg
+*.svg
+*.pdf
+*.eps
+
+# checkpoints
+*.safetensors
+*.bin
+*.h5
+*.pkl
+checkpoints/
+ckpt/
+
+# slurm outputs
+slurm-*
+*.out
+*.err
+
+# reports
+split_report.md
+misc/

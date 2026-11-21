@@ -1,0 +1,49 @@
+# EEG <-> audio contrastive stage. Any key can be overridden on the CLI, e.g. optim.lr=3e-4
+
+data:
+  map_csv: sparr_trial_map.csv
+  seg_s: 5.0
+  hop_s: 2.5
+  delta_range: [1.0, 3.0]   # C1 time-shift range (seconds)
+  use_mixture: true         # false drops C2 (swapped attention) and the C3 negative
+  snr_db: [-5.0, 5.0]       # attended / interferer SNR range of the synthetic mixtures
+  require_diff_speaker: true
+  eeg_norm: window          # window | none
+  jitter: trial             # train only: none | trial | window. trial = one random phase per trial per epoch (no overlap within an epoch)
+  batch_size: 8             # per GPU
+  num_workers: 4            # per GPU
+
+model:
+  d: 256
+  d_c: 16
+  n_adcblocks: 6
+  audio_backbone: facebook/wav2vec2-base    # or "dummy" for tests
+  freeze_audio: true
+  w_subj2: 1.0              # weight of the other-subject (C3) loss term
+  init_temp: 0.07
+
+optim:
+  lr: 0.0001
+  audio_lr_mult: 0.1        # only when freeze_audio is false
+  wd: 0.01
+  warmup_steps: 500
+  clip: 5.0
+  amp: fp16                 # none | fp16 | bf16 (V100 has no real bf16)
+
+train:
+  epochs: 30
+  out_dir: runs/exp1
+  seed: 0
+  resume: true              # continue from <out_dir>/last.pt if it exists
+  max_steps_per_epoch: 0    # 0 = full epoch
+  val_max_batches: 0
+  eeg_embed_plot: true      # after each validation: EEG embeddings of 3 fixed validation signals (png + npz in out_dir/eeg_embeddings, image to wandb)
+  pair_map_anchors: 16
+  cos_sim_map: true         # after each validation: cos-sim map of every contrastive pair (png + npz in out_dir/cos_sim_maps, image to wandb)
+
+wandb:                      # online (wandb default); needs `wandb login` or WANDB_API_KEY on the node
+  enabled: true
+  project: eeg-contrastive
+  entity: null
+  name: cont_5s
+  tags: []
