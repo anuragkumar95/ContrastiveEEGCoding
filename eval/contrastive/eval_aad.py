@@ -7,15 +7,20 @@ the larger mean frame-wise cosine to the EEG". Accuracy is reported for decision
 overall and per subject, with a 95% Wilson interval. A mismatched-EEG control (EEG of another anchor) must
 come out at ~50%.
 
-  python eval_aad.py --ckpt runs/exp1/best.pt --split test
+  python eval/contrastive/eval_aad.py --ckpt runs/exp1/best.pt --split test
 """
 import argparse
 import json
 import math
+import os
+import sys
 from collections import defaultdict
 
 import torch
 from torch.utils.data import DataLoader
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path[:0] = [ROOT, os.path.join(ROOT, "train", "contrastive")]   # repo root (Data, model), config, trainer
 
 from config import Config
 from model.contrastive_loss import aad_stats

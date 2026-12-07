@@ -1,10 +1,15 @@
 """
 Entry point of the contrastive stage (single process or multi-GPU). Re-running the same command resumes from <train.out_dir>/last.pt.
 
-  python train_contrastive.py --config config/config_contrastive_joint.yaml [section.key=value ...]
-  torchrun --standalone --nproc_per_node=4 train_contrastive.py --config config/config_contrastive_joint.yaml train.out_dir=runs/exp1
+  python train/contrastive/train_contrastive.py --config config/config_contrastive_joint.yaml [section.key=value ...]
+  torchrun --standalone --nproc_per_node=4 train/contrastive/train_contrastive.py --config config/config_contrastive_joint.yaml train.out_dir=runs/exp1
 """
 import argparse
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, ROOT)                                  # repo root: Data, model
 
 from config import Config
 from trainer import Trainer
