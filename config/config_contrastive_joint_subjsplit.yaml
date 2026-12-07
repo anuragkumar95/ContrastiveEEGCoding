@@ -1,0 +1,40 @@
+# Hyper-parameters of runs/joint_KUL_SPARR_encoder_5_swap-eeg, listing only the keys of config_contrastive_joint.yaml (the rest are dataclass defaults).
+# New vs the run: map_csv (subject-disjoint split), isolate_splits, out_dir, wandb name.
+data:
+  map_csv: Data/joint_trial_map_final_subjsplit.csv
+  seg_s: 5.0
+  hop_s: {kul: 3.0, sparr: 3.0}
+  delta_range: [2.5, 5.0]
+  delta_neg_gap_s: 0.75
+  n_time_negs: 5
+  n_stim_negs: 5
+  snr_db: [0.0, 0.0]
+  eeg_norm: global
+  swap_p: 0.25
+  ch_drop_p: 0.1
+  ch_drop_range: [1, 8]
+  split_by: map
+  val_datasets: [sparr, kul]
+  dataset_weights: {kul: 0.25, sparr: 0.75}
+  epoch_anchors: 25000
+  batch_size: 32
+  isolate_splits: {kul: true, sparr: false}
+
+model:
+  audio_backbone: facebook/wav2vec2-large-xlsr-53
+  audio_layer: mean:14-18
+  audio_power_law: 0.3
+  patch_norm: layer
+  dropout: 0.1
+  sub_inv_margin: 0.25
+  w_c3: 0
+
+train:
+  epochs: 50
+  out_dir: ./runs/joint_KUL_SPARR_encoder_5_swap-eeg_subjsplit
+  subject_map_n: 85
+  subject_map_datasets: [kul, sparr]
+
+wandb:
+  name: joint_KUL_SPARR_encoder_5_swap-eeg_subjsplit
+  tags: [joint, sparr, kul]

@@ -17,9 +17,10 @@ export OMP_NUM_THREADS=1
 # compute nodes may have no internet: pre-download the backbone once on a login node:
 #   python -c "from transformers import Wav2Vec2Model as M; M.from_pretrained('facebook/wav2vec2-base')"
 export HF_HUB_OFFLINE=1
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True   # less allocator fragmentation (avoids the time_shift wav2vec2 OOM)
 
 # 2 GPUs x batch 8 = effective batch 32. Rerunning this script resumes from <out_dir>/last.pt
-torchrun --standalone --nproc_per_node=2 train_contrastive.py --config config/config_contrastive_joint.yaml
+torchrun --standalone --nproc_per_node=2 train_contrastive.py --config config/config_contrastive_joint_subjsplit.yaml
 
 # # AAD accuracy (cosine similarity) of the best checkpoint on held-out subjects
 # python eval_aad.py --ckpt runs/sparr_5s_3negs_layers3-9/best.pt --split test --out runs/sparr_5s_3negs_layers3-9/aad_test.json
