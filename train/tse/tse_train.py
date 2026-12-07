@@ -1,7 +1,7 @@
 """
 Train the EEG-conditioned TSE (tse_model.EEGTSE) on the contrastive dataset, with the frozen EEG tower from a contrastive checkpoint.
 
-  python tse_train.py --enc_ckpt runs/joint_5s_3negs_sub-mat/best.pt --out_dir runs/tse_joint
+  python train/tse/tse_train.py --enc_ckpt runs/joint_5s_3negs_sub-mat/best.pt --out_dir runs/tse_joint
 
 Data: the dataset's own two-talker mixtures. Target = audio_pos (attended, gain-scaled), interferer = audio_int, mixture = their sum.
 Swap augmentation (--swap, default on): the same mixture is also paired with `eeg_swap` (the subject's EEG while listening to the
@@ -12,11 +12,15 @@ import argparse
 import json
 import math
 import os
+import sys
 import time
 
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path[:0] = [ROOT, os.path.join(ROOT, "train", "contrastive")]   # repo root (Data, model), train/contrastive (config)
 
 from config import Config
 from Data.contrastive_dataset import BalancedSampler
@@ -89,7 +93,7 @@ def main():
     ap.add_argument("--spec_w", type=float, default=10.0, help="weight of the spectral loss next to -SI-SDR (dB)")
     ap.add_argument("--swap", type=int, default=1)
     ap.add_argument("--amp", default="fp16", choices=["fp16", "bf16", "none"])
-    ap.add_argument("--blocks", type=int, default=4)
+    ap.add_argument("--blocks", type=int, default=6)
     ap.add_argument("--C", type=int, default=256)
     ap.add_argument("--N", type=int, default=128)
     ap.add_argument("--H", type=int, default=128)
