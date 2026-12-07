@@ -10,16 +10,17 @@
 
 # Only settings that differ from the dataclass defaults in config.py are listed (everything else takes its default).
 data:
-  map_csv: joint_trial_map_final.csv   # train / val / test; one val and one test recording per subject, stimuli balanced (add_test_split.py, split_report.md)
+  map_csv: Data/joint_trial_map_final.csv   # train / val / test; one val and one test recording per subject, stimuli balanced (add_test_split.py, split_report.md)
   seg_s: 5.0
-  hop_s: {sparr: 3.0, kul: 3.0}      # SPARR: non-overlapping windows; KUL: overlapping (only 8 stimuli / 12.8 h)
-  delta_range: [2.5, 5.0]          # C1 time shift (s): every shifted negative is 2-5 s from the anchor, earlier or later; same for KUL / SPARR and train / val / test
-  delta_neg_gap_s: 0.75            # any two shifted negatives are >= 0.75 s apart
-  n_time_negs: 5                   # C1: 5 time-shifted windows of the same trial per anchor (group of 6)
-  n_stim_negs: 5                   # C2 / C3 / C4: up to 5 other stimuli at the same time per anchor (a subject has only 3-12 trials)
+  hop_s: {sparr: 1.0, kul: 1.0}      # SPARR: non-overlapping windows; KUL: overlapping (only 8 stimuli / 12.8 h)
+  delta_range: [2.5, 5.0]          # time_shift offset (s): every shifted negative is 2-5 s from the anchor, earlier or later; same for KUL / SPARR and train / val / test
+  delta_neg_gap_s: 0.5            # any two shifted negatives are >= 0.75 s apart
+  n_time_negs: 5                   # time_shift: 5 time-shifted windows of the same trial per anchor (group of 6)
+  n_stim_negs: 5                   # attn_swap / C3 / sub_inv: up to 5 other stimuli at the same time per anchor (a subject has only 3-12 trials)
   snr_db: [0.0, 0.0]               # no SNR randomisation: every mixture is attended + interferer at equal level (0 dB), as in KUL
   eeg_norm: global                 # per-dataset (sparr / kul), per-channel mean/std from the TRAIN recordings, applied to train and val
-  ch_drop_p: 0.1                 # train only: chance a window gets channel dropout
+  swap_p: 0.25                      # probability of swapping left to right hemisphere channels
+  ch_drop_p: 0.1                   # train only: chance a window gets channel dropout
   ch_drop_range: [1, 8]            # channels zeroed per dropped window (uniform, inclusive)
   split_by: map                    # the map's own split column: one held-out trial per subject
   val_datasets: [sparr, kul]       # validated and plotted separately
@@ -33,15 +34,15 @@ model:
   audio_power_law: 0.3             # power-law compression sign(x)|x|^0.3 of every waveform fed to the audio tower (mixtures stay linear)
   patch_norm: layer                # group (GroupNorm(1,d_c), old default) | layer (LayerNorm over d_c per token, keeps per-window amplitude)
   dropout: 0.1                     # EEG conv-stack dropout (was 0.1)
-  c4_margin: 0.25                   # C4 triplet margin: relu(cos(anchor, -ve) - cos(anchor, +ve) + margin) on the mean frame-wise cosine
-  w_c3: 0                         # C3 = AAD loss: InfoNCE eeg vs [attended | interferer] audio of the whole batch, false negatives masked (0 = off; divisor stays 3, so 0.5 = half the weight of C1/C2/C4)
+  sub_inv_margin: 0.25                   # sub_inv triplet margin: relu(cos(anchor, -ve) - cos(anchor, +ve) + margin) on the mean frame-wise cosine
+  w_c3: 0                         # C3 = AAD loss: InfoNCE eeg vs [attended | interferer] audio of the whole batch, false negatives masked (0 = off; divisor stays 3, so 0.5 = half the weight of time_shift/attn_swap/sub_inv)
 
 train:
   epochs: 50
-  out_dir: ./runs/joint_KUL_SPARR_encoder_5   # new dir: audio backbone changed (1024-d), an old last.pt would not load
+  out_dir: ./runs/joint_KUL_SPARR_encoder_5_swap-eeg_2s-segs   # new dir: audio backbone changed (1024-d), an old last.pt would not load
   subject_map_n: 85
   subject_map_datasets: [kul, sparr]      # subject cosine map for KUL only (empty / omitted = every validated dataset)
 
 wandb:
-  name: joint_KUL_SPARR_encoder_5
+  name: joint_KUL_SPARR_encoder_5_swap-eeg_2s-segs
   tags: [joint, sparr, kul]

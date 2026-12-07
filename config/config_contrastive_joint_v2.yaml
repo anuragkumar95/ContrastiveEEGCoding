@@ -1,0 +1,50 @@
+# Joint training on SparrKULee + KUL from scratch (Data/joint_trial_map_final.csv), using the pair-type names
+# time_shift (C1), attn_swap (C2) and sub_inv (C4). Same data / model settings as config_contrastive_joint.yaml.
+#
+# Split: the map's `split` column (one val and one test recording per subject). KUL and SparrKULee subjects have separate
+# ids (and subject layers). Validation and test metrics and plots are computed per dataset (val/sparr/*, val/kul/*);
+# best.pt is selected on the mean validation infonce_loss of the two datasets.
+# Note: the AUDIO of a held-out trial is still heard in training through other subjects' recordings of the same stimulus
+# (and, in KUL, the partner-track trial), so validation measures generalisation to new EEG recordings of seen audio.
+
+# Only settings that differ from the dataclass defaults in config.py are listed.
+data:
+  map_csv: Data/joint_trial_map_final.csv
+  seg_s: 5.0
+  hop_s: {sparr: 1.0, kul: 1.0}    # window hop (s) per dataset
+  delta_range: [2.5, 5.0]          # time_shift: every shifted negative is 2.5-5 s from the anchor, earlier or later
+  delta_neg_gap_s: 0.5             # time_shift: any two shifted negatives are >= 0.5 s apart
+  n_time_negs: 5                   # time_shift: 5 shifted windows of the same trial per anchor (group of 6)
+  n_stim_negs: 5                   # attn_swap / sub_inv: up to 5 other stimuli at the same time per anchor
+  snr_db: [0.0, 0.0]               # every mixture is attended + interferer at equal level (0 dB), as in KUL
+  eeg_norm: global                 # per-dataset, per-channel mean / std of the train recordings
+  swap_p: 0.25                     # train only: probability of mirroring left / right hemisphere channels
+  ch_drop_p: 0.1                   # train only: probability a window gets channel dropout
+  ch_drop_range: [1, 8]            # channels zeroed per dropped window (uniform, inclusive)
+  split_by: map
+  val_datasets: [sparr, kul]       # validated, tested and plotted separately
+  dataset_weights: {sparr: 0.75, kul: 0.25}   # share of each dataset per training epoch
+  epoch_anchors: 25000             # anchors per training epoch
+  batch_size: 32                   # per GPU
+
+model:
+  audio_backbone: facebook/wav2vec2-large-xlsr-53
+  audio_layer: "mean:14-18"        # fixed mean of hidden_states[14..18] (as in Defossez et al. released code)
+  audio_power_law: 0.3             # sign(x)|x|^0.3 on every waveform fed to the audio tower
+  patch_norm: layer                # LayerNorm over d_c per token
+  dropout: 0.1                     # EEG conv-stack dropout
+  w_time_shift: 1.0                # loss weights of the pair types
+  w_attn_swap: 1.0
+  w_sub_inv: 1.0
+  sub_inv_margin: 0.25             # sub_inv triplet margin: relu(cos(anchor, -ve) - cos(anchor, +ve) + margin)
+  w_c3: 0                          # C3 = AAD loss over the batch (0 = off; the divisor stays 3)
+
+train:
+  epochs: 50
+  out_dir: ./runs/joint_KUL_SPARR_v2_named-losses   # new dir: metric names changed, do not resume an old run
+  subject_map_n: 85
+  subject_map_datasets: [kul, sparr]
+
+wandb:
+  name: joint_KUL_SPARR_v2_named-losses
+  tags: [joint, sparr, kul]

@@ -1,0 +1,49 @@
+# Joint training on SparrKULee + KUL from scratch (joint_trial_map.csv, built by build_joint_map.py).
+# Same structure as config_contrastive_sparr.yaml / config_contrastive_kul.yaml; the lines that differ are the dataset-specific
+# ones (per-dataset hop, the split, sampling weights, per-dataset validation). Mixtures are always 0 dB (no SNR sampling).
+#
+# Split: ONE random trial of every subject is held out for validation (`split` column of the map, seeded). KUL subjects and
+# SparrKULee subjects have separate ids (and so separate subject matrices). Validation, plots and metrics are computed
+# separately for each dataset (val/sparr/*, val/kul/*); the checkpoint criterion is the mean of their infonce_loss.
+# Note: the AUDIO of a held-out trial is still heard in training through the other subjects' recordings of the same stimulus
+# (and, in KUL, through the partner-track trial), so validation measures generalisation to new EEG recordings of seen audio.
+
+# Only settings that differ from the dataclass defaults in config.py are listed (everything else takes its default).
+data:
+  map_csv: Data/joint_trial_map_final.csv   # train / val / test; one val and one test recording per subject, stimuli balanced (add_test_split.py, split_report.md)
+  seg_s: 5.0
+  hop_s: {sparr: 3.0, kul: 3.0}      # SPARR: non-overlapping windows; KUL: overlapping (only 8 stimuli / 12.8 h)
+  delta_range: [2.5, 5.0]          # time_shift offset (s): every shifted negative is 2-5 s from the anchor, earlier or later; same for KUL / SPARR and train / val / test
+  delta_neg_gap_s: 0.75            # any two shifted negatives are >= 0.75 s apart
+  n_time_negs: 5                   # time_shift: 5 time-shifted windows of the same trial per anchor (group of 6)
+  swap_pairs: true                 # KUL: attn_swap = swapped attention (trial i vs i+4); negatives = the other talker at t and at the time_shift offsets. Sparr keeps the old attn_swap
+  n_stim_negs: 5                   # attn_swap / C3 / sub_inv: up to 5 other stimuli at the same time per anchor (a subject has only 3-12 trials)
+  snr_db: [0.0, 0.0]               # no SNR randomisation: every mixture is attended + interferer at equal level (0 dB), as in KUL
+  eeg_norm: global                 # per-dataset (sparr / kul), per-channel mean/std from the TRAIN recordings, applied to train and val
+  swap_p: 0.25                     # train only: chance an anchor's EEG is hemisphere-mirrored (left <-> right electrodes, midline fixed); applied BEFORE channel dropout
+  ch_drop_p: 0.1                 # train only: chance a window gets channel dropout
+  ch_drop_range: [1, 8]            # channels zeroed per dropped window (uniform, inclusive)
+  split_by: map                    # the map's own split column: one held-out trial per subject
+  val_datasets: [sparr, kul]       # validated and plotted separately
+  dataset_weights: {sparr: 0.75, kul: 0.25}   # share of each dataset in a training epoch (KUL is small: it would overfit if oversampled)
+  epoch_anchors: 25000             # anchors per training epoch
+  batch_size: 32
+
+model:
+  audio_backbone: facebook/wav2vec2-large-xlsr-53   # as in Defossez et al. released code (brainmagick)
+  audio_layer: "mean:14-18"        # fixed mean of hidden_states[14..18] (brainmagick Wav2VecTransformer layers=(14,15,16,17,18)); NOT the paper text's "last 4"
+  audio_power_law: 0.3             # power-law compression sign(x)|x|^0.3 of every waveform fed to the audio tower (mixtures stay linear)
+  patch_norm: layer                # group (GroupNorm(1,d_c), old default) | layer (LayerNorm over d_c per token, keeps per-window amplitude)
+  dropout: 0.1                     # EEG conv-stack dropout (was 0.1)
+  sub_inv_margin: 0.25                   # sub_inv triplet margin: relu(cos(anchor, -ve) - cos(anchor, +ve) + margin) on the mean frame-wise cosine
+  w_c3: 0                         # C3 = AAD loss: InfoNCE eeg vs [attended | interferer] audio of the whole batch, false negatives masked (0 = off; divisor stays 3, so 0.5 = half the weight of time_shift/attn_swap/sub_inv)
+
+train:
+  epochs: 50
+  out_dir: ./runs/joint_KUL_SPARR_encoder_6   # new dir: audio backbone changed (1024-d), an old last.pt would not load
+  subject_map_n: 85
+  subject_map_datasets: [kul, sparr]      # subject cosine map for KUL only (empty / omitted = every validated dataset)
+
+wandb:
+  name: joint_KUL_SPARR_encoder_6
+  tags: [joint, sparr, kul, swap]
