@@ -14,7 +14,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from model.contrastive_encoders import ContrastiveEncoders
+from model.TRACE.contrastive_encoders import ContrastiveEncoders
 
 NEG = -1e4   # logit for a missing negative (fp16-safe)
 SHIFT_EDGES = [0.5 * i for i in range(11)] + [float("inf")]      # |time shift| bins (s) of the per-shift time_shift accuracy (eval only)

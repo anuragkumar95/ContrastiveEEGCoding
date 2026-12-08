@@ -23,7 +23,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path[:0] = [ROOT, os.path.join(ROOT, "train", "contrastive")]   # repo root (Data, model), config, trainer
 
 from config import Config
-from model.contrastive_loss import aad_stats
+from model.TRACE.contrastive_loss import aad_stats
 from trainer import load_model_state
 
 ALL_WINDOWS = (1, 2, 5, 10)      # seconds; only those that fit inside the clip length are reported

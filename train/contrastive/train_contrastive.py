@@ -1,8 +1,8 @@
 """
 Entry point of the contrastive stage (single process or multi-GPU). Re-running the same command resumes from <train.out_dir>/last.pt.
 
-  python train/contrastive/train_contrastive.py --config config/config_contrastive_joint.yaml [section.key=value ...]
-  torchrun --standalone --nproc_per_node=4 train/contrastive/train_contrastive.py --config config/config_contrastive_joint.yaml train.out_dir=runs/exp1
+  python train/contrastive/train_contrastive.py --config config/Stage1-Contrastive/config_contrastive_joint.yaml [section.key=value ...]
+  torchrun --standalone --nproc_per_node=4 train/contrastive/train_contrastive.py --config config/Stage1-Contrastive/config_contrastive_joint.yaml train.out_dir=runs/exp1
 """
 import argparse
 import os
@@ -31,7 +31,7 @@ def str2bool(v):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default="config/config_contrastive_joint.yaml")
+    ap.add_argument("--config", default="config/Stage1-Contrastive/config_contrastive_joint.yaml")
     ap.add_argument("overrides", nargs="*", help="section.key=value, e.g. optim.lr=3e-4")
     ap.add_argument("--add_direction_classification", type=str2bool, default=None, metavar="True/False",
                     help="auxiliary attended-side (L/R) classifier; default: the config value")

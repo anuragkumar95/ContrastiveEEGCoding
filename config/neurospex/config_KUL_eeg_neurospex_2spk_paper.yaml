@@ -1,0 +1,61 @@
+## NeuroSpex baseline (arXiv:2409.02489), paper-faithful architecture, trained with the SAME trainer, data and splits as TRACE:
+##   python train/tse/train_tse.py --config config/neurospex/config_KUL_eeg_neurospex_2spk_paper.yaml
+## Same format as config/Stage2-TSE/*.yaml (TSEConfig). Speaker extractor at the speech width Nx=256, cross-attention -> 256-dim Xca,
+## EEG encoder = preConv + 6 AdC blocks. Audio is the raw 8 kHz waveform; the EEG is the trial map's 64 Hz KUL EEG (interpolated to the speech frames inside the model).
+## NOTE: the parameter count of this architecture is 10.65M here; the paper reports 5.09M (see README of config/neurospex).
+
+arch: neurospex
+
+data:
+  ds: kul                            # KUL only (the NeuroSpex setting); val_ds / test_ds default to the same
+  audio_sr: 8000                     # raw-waveform input rate (default: the map's highest rate)
+  seg_s: 5.0                         # paper: utterances truncated to 4 s
+  hop_s: 1.0                         # hop of the train windows (train windows get a random phase every epoch)
+  eval_hop_s: 1.0                    # hop of the val / test windows (non-overlapping)
+  batch_size: 8                      # windows per GPU
+  num_workers: 8
+  swap_p: 0                          # no EEG augmentation (hemisphere mirroring / channel dropout), as in the original recipe
+  ch_drop_p: 0
+  overrides:                         # the data settings of the TRACE encoder run (runs/joint_KUL_SPARR_encoder_5_swap-eeg): the baseline sees the same mixtures
+    audio_rms: 0.05                  # every source is normalised to this RMS before mixing
+    snr_db: [0.0, 0.0]               # mixture SNR (dB)
+    eeg_norm: global                 # per-dataset train mean / std
+    require_diff_speaker: true
+    jitter: trial                    # train windows: random phase per trial and epoch
+
+neurospex:                           # architecture (omitted keys keep their default = these values, see NeuroSpexCfg in train/tse/tse_config.py)
+  Nx: 256                            # speech embedding width
+  L: 20                              # speech encoder kernel / decoder frame length; stride / hop = L / 2
+  Ny: 64                             # EEG channels
+  n_adcblocks: 6                     # AdC blocks (NeuroSpex_6)
+  n_adcheads: 2
+  preconv_kernel_size: 8
+  dconv_kernel_size: 10
+  eeg_dropout: 0.1
+  n_ca_blocks: 4                     # cross-attention + TCN pairs
+  n_ca_heads: 1
+  tcn_channels: 256                  # H
+  tcn_kernel_size: 3                 # P
+  n_tcn_depth: 4                     # X
+  n_tcn_repeats: 3
+  dropout: 0.1
+  causal: false
+
+optim:
+  lr: 1.0e-4
+  wd: 0.0                            # the original recipe uses Adam
+  warmup_steps: 1000
+  clip: 5.0
+  accum_steps: 2                     # 8 x 4 = effective batch 32 per GPU (paper)
+  amp: bf16
+
+train:
+  loss: sisdr                        # NeuroSpex trains on -SI-SDR only
+  epochs: 200
+  steps_per_epoch: 500               # CAP on the epoch length in optimizer steps
+  out_dir: ./runs/neurospex_KUL_baseline
+  seed: 777
+
+wandb:
+  name: neurospex_KUL_baseline
+  tags: [neurospex, baseline, sisdr, kul]

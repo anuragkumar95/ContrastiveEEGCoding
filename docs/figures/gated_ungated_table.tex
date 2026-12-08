@@ -1,0 +1,19 @@
+\documentclass{article}
+\usepackage[paperwidth=17cm,paperheight=4.2cm,margin=3mm]{geometry}
+\usepackage{booktabs}
+\pagestyle{empty}
+\begin{document}
+\begin{tabular}{lcccc}
+\toprule
+& \multicolumn{2}{c}{Gated} & \multicolumn{2}{c}{Ungated} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+EEG input & att & int & att & int \\
+\midrule
+real & 3.5/4.3 & $-$9.1/$-$9.9 & 3.5/4.1 & $-$13.2/$-$13.9 \\
+zeros & 0.0/0.0 & 0.0/0.0 & $-$2.3/$-$7.4 & $-$7.9/$-$2.9 \\
+noise & 0.0/0.0 & 0.0/0.0 & $-$8.0/$-$2.8 & $-$1.7/$-$6.9 \\
+unpaired (other-subject) & $-$1.4/$-$1.8 & $-$2.0/$-$1.5 & $-$3.9/$-$4.8 & $-$5.8/$-$4.9 \\
+unpaired (other-trial) & $-$1.6/$-$1.8 & $-$1.7/$-$1.6 & $-$4.5/$-$5.1 & $-$5.2/$-$4.7 \\
+\bottomrule
+\end{tabular}
+\end{document}

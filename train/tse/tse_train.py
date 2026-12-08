@@ -24,7 +24,7 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, "train", "contrastive")]   # repo root 
 
 from config import Config
 from Data.contrastive_dataset import BalancedSampler
-from model.tse_model import EEGTSE, load_eeg_tower, STFT
+from model.TRACE.tse_model import EEGTSE, load_eeg_tower, STFT
 
 
 def si_sdr(est, ref, eps=1e-8):

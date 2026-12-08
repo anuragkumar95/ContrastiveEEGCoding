@@ -1,0 +1,47 @@
+# EEG-conditioned target speaker extraction (train_tse.py): STFT audio encoder + linear EEG fusion, magnitude mask + complex residual, a pair head whose gate scales both.
+# Only settings that DIFFER from the defaults in tse_config.py are listed (plus the few you always have to choose, marked NECESSARY).
+# Data settings not listed (5 s windows, SNR, EEG norm, splits) come from the contrastive checkpoint; every omitted key keeps its default.
+
+# ---- NECESSARY: no usable default ---------------------------------------------------------------------------------------------------------------
+enc_ckpt: runs/joint_KUL_SPARR_encoder_5_swap-eeg/epoch_026.pt     # frozen EEG tower (+ the data config); required
+
+data:
+  ds: kul                            # NECESSARY: training dataset (default 'all' = SparrKULee + KUL); val_ds / test_ds default to the same
+  val_ds: kul                        # datasets validated each epoch (val/<ds>/..., val/sisdr_mean picks best.pt)
+  test_ds: kul                       # datasets tested each epoch
+  batch_size: 8                      # NECESSARY: windows per GPU. Also the size of the minibatches the negatives are forwarded in
+  hop_s: 1.0                         # hop of the train windows (default: the encoder checkpoint's)
+  eval_hop_s: 1.0                    # hop of the val / test windows (default: same as hop_s)
+  swap_p: 0                          # hemisphere-mirroring augmentation off (default 0.25)
+  ch_drop_p: 0                       # channel dropout off (default 0.1)
+
+model:
+  fusion: linear                     # NECESSARY: EEG fusion: linear | cross_attn | film (default cross_attn)
+  head_act: sigmoid2                 # latent magnitude mask activation (default sigmoid): sigmoid2 = 2 sigmoid, gain 1 at init
+  dec_in_norm: true                  # parameter-free LayerNorm on the decoder input
+  out_norm: true                     # out_mag rescaled per window to the mixture's mean compressed magnitude (the residual with it)
+  eeg_mlp: true                      # trainable residual MLP on the raw 64 EEG channels in front of the frozen tower
+  grad_ckpt: false                   # DPRNN gradient checkpointing off (default on): more GPU memory, faster steps
+  # pair head: classifier on (mixture, open output, EEG) whose sigmoid gates BOTH the magnitude mask and the complex residual (g = 0 -> the mixture)
+  pair_dropout: 0.2                  # dropout of the head
+  pair_zfused: grad                  # z_fused as an input of the head: off | detach | grad (grad: BCE also reaches fuse / enc)
+  pair_gate_detach: true             # true: g carries no gradient, only the BCE trains the head; false: SI-SDR / adv reach it through g
+  g_min: 0.01                        # gate floor: g = 0.01 + 0.99 sigmoid(logit) in training; eval_hard_gate (default false) binarises it in val / test
+
+optim:
+  lr: 2.0e-4                         # NECESSARY (default 5e-4)
+  accum_steps: 2                     # micro-batches per optimizer step: effective batch = batch_size x GPUs x accum_steps; warmup_steps / steps_per_epoch count optimizer steps
+
+train:
+  loss: sisdr+pair_adv               # NECESSARY: sisdr | sisdr+mse | sisdr+pair_ce (SI-SDR + BCE of the pair head, gated output) | sisdr+pair_adv (+ the adversarial term on the negatives)
+  out_dir: ./runs/tse_STFT_final_linear_pair-adv6-3     # NECESSARY: checkpoints, log.jsonl and config.json; an existing last.pt is resumed
+  epochs: 100                        # default 30
+  steps_per_epoch: 500               # CAP on the epoch length in optimizer steps (default 0 = the data's own length)
+  train_eval_windows: 2000           # also evaluate this many fixed TRAIN windows like val / test each epoch (default 0 = off)
+  n_negs: 8                          # negatives per anchor EEG: zeros | noise | unpaired real EEG (locked or not), 1/3 each; real ones from stimuli other than the attended / interferer
+  loss_w_adv: 0.01                    # weight of the adversarial term on the negatives (default 0 = off); mean[relu(|dSDR_att| - m) + relu(|dSDR_int| - m)], m = adv_margin_db (1 dB)
+  adv_ramp_steps: 0                  # 0 = full weight from step 0 (default: a 1000-step ramp)
+
+wandb:
+  name: tse_STFT_final_linear_pair-adv6-3     # NECESSARY to tell runs apart
+  tags: [tse, sisdr, stft, linear-fusion, pair-adv, pair-head-seq]
