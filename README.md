@@ -196,9 +196,9 @@ Further control experiments for the extractor (more datasets and ablations of th
 The pretrained EEG encoder is used in an STFT-domain extractor (`train/tse`, `model/TRACE/tse_model.py`). Two variants
 are compared on the KUL mixtures with the real, paired EEG (5 s windows, 1152 windows per split):
 
-- **Ungated**: trained with the SI-SDR loss only (`tse_STFT_final`, epoch 74).
+- **Ungated**: trained with the SI-SDR loss only (`tse_STFT_final`).
 - **Gated**: additionally trained with a pair head that closes the mask when the EEG does not belong to the
-  mixture (`tse_STFT_final_linear_pair-adv6-2`, epoch 25).
+  mixture (`tse_STFT_final_linear_pair-adv6-2`).
 
 | Model | Split | SI-SDR att (dB) | SI-SDR int (dB) | att − int (dB) | Decision acc. |
 |---|---|---|---|---|---|
@@ -218,11 +218,11 @@ Each point is one window: x = SI-SDR against the attended speaker, y = SI-SDR ag
 speaker extracted, orange: interferer extracted). The histogram above each panel is the density of the x values.
 Columns are the EEG inputs: real, zeros, noise, unpaired (another subject) and, for the gated model, other-trial EEG.
 
-**Ungated** (`tse_STFT_final`, epoch 74), validation:
+**Ungated** (`tse_STFT_final`), validation:
 
 <p align="center"><img src="docs/figures/tse_ungated_scatter_val_controls.png" width="900" alt="Ungated, validation"></p>
 
-**Gated** (`tse_STFT_final_linear_pair-adv6-2`, epoch 25), validation:
+**Gated** (`tse_STFT_final_linear_pair-adv6-2`), validation:
 
 <p align="center"><img src="docs/figures/tse_gated_scatter_val_controls.png" width="1100" alt="Gated, validation"></p>
 
