@@ -211,3 +211,22 @@ SI-SDR improvement over the mixture equals the att value (the mixture is at 0.0 
 windows whose output is closer to the attended than to the interfering speaker. The two variants extract the attended
 speaker equally well from real EEG; the gate's benefit shows on the control inputs (zero, noise, unpaired EEG), see the
 table above.
+
+### Scatter plots with and without the gate
+
+Each point is one window: x = SI-SDR against the attended speaker, y = SI-SDR against the interferer (blue: attended
+speaker extracted, orange: interferer extracted). The histogram above each panel is the density of the x values.
+Columns are the EEG inputs: real, zeros, noise, unpaired (another subject) and, for the gated model, other-trial EEG.
+
+**Ungated** (`tse_STFT_final`, epoch 74), validation:
+
+<p align="center"><img src="docs/figures/tse_ungated_scatter_val_controls.png" width="900" alt="Ungated, validation"></p>
+
+**Gated** (`tse_STFT_final_linear_pair-adv6-2`, epoch 25), validation:
+
+<p align="center"><img src="docs/figures/tse_gated_scatter_val_controls.png" width="1100" alt="Gated, validation"></p>
+
+Test split: [ungated](docs/figures/tse_ungated_scatter_test_controls.png), [gated](docs/figures/tse_gated_scatter_test_controls.png).
+Without the gate the wrong-speaker windows sit at about −22 dB and the right ones at about +13 dB, also for zero and
+noise EEG. With the gate, the zero and noise outputs collapse to about 0 dB, and a share of the real-EEG windows (about
+20 %) is pulled towards 0 dB as well.
