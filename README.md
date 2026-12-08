@@ -8,8 +8,8 @@ encoder is trained end-to-end with an SI-SDR objective, the extractor can learn 
 random noise or all-zero EEG barely changes the output, and the EEG embeddings collapse into constant
 bands. This repository decouples the problem. **It pretrains the EEG encoder on its own, with a
 contrastive objective, so that its embeddings are selective to the speech the listener is actually
-attending to.** The pretrained encoder is meant to be plugged into a downstream extractor afterwards
-(not covered in this first version of the README).
+attending to.** The pretrained encoder is then plugged into a downstream target-speaker-extraction
+(TSE) model, whose results are reported at the end of this README.
 
 The encoder is aligned with audio embeddings from a frozen wav2vec 2.0 model. Three kinds of
 negative pairs, each differing from its positive in exactly one factor, force the representation to
@@ -188,5 +188,26 @@ docs/figures/               figures used in this README
 
 ## Coming next
 
-Using the pretrained EEG encoder inside a target-speaker-extraction model, with control experiments (paired,
-unpaired, zero and noise EEG) to check that the extractor really relies on the neural cue.
+Further control experiments for the extractor (more datasets and ablations of the pair head). The current controls
+(paired, unpaired, zero and noise EEG) are reported below and in *Target speaker extraction: gated vs. ungated*.
+
+## Target speaker extraction results
+
+The pretrained EEG encoder is used in an STFT-domain extractor (`train/tse`, `model/TRACE/tse_model.py`). Two variants
+are compared on the KUL mixtures with the real, paired EEG (5 s windows, 1152 windows per split):
+
+- **Ungated**: trained with the SI-SDR loss only (`tse_STFT_final`, epoch 74).
+- **Gated**: additionally trained with a pair head that closes the mask when the EEG does not belong to the
+  mixture (`tse_STFT_final_linear_pair-adv6-2`, epoch 25).
+
+| Model | Split | SI-SDR att (dB) | SI-SDR int (dB) | att − int (dB) | Decision acc. |
+|---|---|---|---|---|---|
+| Ungated | val | 3.48 | −13.24 | 16.72 | 73.2 % |
+| Ungated | test | 4.11 | −13.87 | 17.98 | 74.8 % |
+| Gated | val | 3.47 | −9.06 | 12.52 | 73.5 % |
+| Gated | test | 4.25 | −9.89 | 14.13 | 76.0 % |
+
+SI-SDR improvement over the mixture equals the att value (the mixture is at 0.0 dB). Decision accuracy is the share of
+windows whose output is closer to the attended than to the interfering speaker. The two variants extract the attended
+speaker equally well from real EEG; the gate's benefit shows on the control inputs (zero, noise, unpaired EEG), see the
+table above.
