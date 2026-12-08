@@ -321,7 +321,7 @@ def main():
     print(model.load_light_state_dict(state["model"]), f"| arch {cfg.arch} | epoch {state.get('epoch')} step {state.get('step')}", flush=True)
     amp_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "none": None}[cfg.optim.amp]
     use_amp = amp_dtype is not None and dev.type == "cuda"
-    tag = f"{os.path.basename(a.ckpt)} (epoch {state.get('epoch')}) | seg {ds0.seg_s:g}s, hop {ds0.hop_s}" + (f" | {a.gate} gate" if model.pair_gate else "")
+    tag = f"seg {ds0.seg_s:g}s, hop {ds0.hop_s}" + (f" | {a.gate} gate" if model.pair_gate else "")
 
     summary = {}
     for sp, dsets in sets.items():

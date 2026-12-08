@@ -216,7 +216,7 @@ table above.
 
 Each point is one window: x = SI-SDR against the attended speaker, y = SI-SDR against the interferer (blue: attended
 speaker extracted, orange: interferer extracted). The histogram above each panel is the density of the x values.
-Columns are the EEG inputs: real, zeros, noise, unpaired (another subject) and, for the gated model, other-trial EEG.
+Columns are the EEG inputs: real, zeros, noise, unpaired (another subject) and other-trial EEG.
 
 **Ungated** (`tse_STFT_final`), validation:
 
