@@ -222,7 +222,7 @@ class Config:
         Returns
            The model, ContrastiveModule
         """
-        from model.contrastive_loss import ContrastiveModule
+        from model.TRACE.contrastive_loss import ContrastiveModule
         m = self.model
         return ContrastiveModule(w_subj2=m.w_subj2, w_time_shift=m.w_time_shift, w_attn_swap=m.w_attn_swap, w_sub_inv=m.w_sub_inv, w_c3=m.w_c3, c3_same_dt=m.c3_same_dt, sub_inv_margin=m.sub_inv_margin, init_temp=m.init_temp, add_direction=m.add_direction_classification, w_direction=m.w_direction, eeg_sr=eeg_sr, audio_sr=audio_sr,
                                  d=m.d, pretrained=m.audio_backbone, freeze_audio=m.freeze_audio, audio_layer=m.audio_layer, audio_power=m.audio_power_law,

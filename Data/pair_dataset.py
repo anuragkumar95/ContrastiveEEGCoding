@@ -8,7 +8,7 @@ An anchor is one EEG window of subject s listening to stimulus A at time t (plus
   time_shift    same subject s, same trial, times t, t+d_1 .. t+d_5            time offset   (5): EEG_s(t_k) vs audio_A(t_k)
   attn_swap     same subject s, same time t, stimuli A, X_1 .. X_5             attention     (<= 5): EEG_s(X_k) vs audio_Xk(t)
   sub_inv     TRIPLETS: anchor EEG_s(A, t); +ve_k (k = 1..5): EEG of another subject x_k on the SAME trial A at t; -ve_k: EEG of the same
-         subject x_k on a DIFFERENT trial X_k at t (X_1 = the interferer B when x_k heard it)  -> triplet loss, see model/contrastive_loss.py
+         subject x_k on a DIFFERENT trial X_k at t (X_1 = the interferer B when x_k heard it)  -> triplet loss, see model/TRACE/contrastive_loss.py
 
 Every anchor carries its own group of up to 6 (x_k, y_k) pairs; member 0 is the anchor's own pair. Diagonal pairs are positives,
 off-diagonal pairs negatives, so each anchor gets a symmetric InfoNCE over its 6 x 6 similarity matrix; a task loss is the mean over

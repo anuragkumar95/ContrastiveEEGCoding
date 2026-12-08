@@ -10,9 +10,9 @@ import torch
 import torch.nn as nn
 import torchaudio.functional as AF
 
-from model.eeg_modules import EEGEncoder
-from model.eeg_patch_encoder import EEGPatchEncoder
-from model.audio_encoder import Wav2Vec2Encoder
+from model.TRACE.eeg_modules import EEGEncoder
+from model.TRACE.eeg_patch_encoder import EEGPatchEncoder
+from model.TRACE.audio_encoder import Wav2Vec2Encoder
 
 PATCH_LEN, STRIDE, TARGET_EEG_SR = 8, 3, 150      # 150 / 3 = 50 Hz = Wav2Vec2 frame rate
 

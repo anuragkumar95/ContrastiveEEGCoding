@@ -1,12 +1,15 @@
-# Contrastive pretraining of an attention-aware EEG encoder
+# TRACE: Temporally-aligned, Robust, Attention-aware Contrastive EEG encoder
+
+**TRACE** pretrains an EEG encoder with a contrastive objective so that its embeddings *trace* the speech the listener
+is attending to: aligned in time, selective to the attended talker, and invariant to the subject.
 
 EEG-assisted target-speaker extraction is only as good as the neural cue it receives. When the EEG
 encoder is trained end-to-end with an SI-SDR objective, the extractor can learn to ignore it: feeding
 random noise or all-zero EEG barely changes the output, and the EEG embeddings collapse into constant
 bands. This repository decouples the problem. **It pretrains the EEG encoder on its own, with a
 contrastive objective, so that its embeddings are selective to the speech the listener is actually
-attending to.** The pretrained encoder is meant to be plugged into a downstream extractor afterwards
-(not covered in this first version of the README).
+attending to.** The pretrained encoder is then plugged into a downstream target-speaker-extraction
+(TSE) model, whose results are reported at the end of this README.
 
 The encoder is aligned with audio embeddings from a frozen wav2vec 2.0 model. Three kinds of
 negative pairs, each differing from its positive in exactly one factor, force the representation to
@@ -23,17 +26,12 @@ frame *i* of the audio cover the same 20 ms.
 
 | Tower | Input | Layers | Output |
 |---|---|---|---|
-| EEG tower (trainable) | `(B, T, 64)` at 128 Hz | resample to 150 Hz, `EEGPatchEncoder` (strided conv, 150 Hz to 50 Hz), per-subject layer, `EEGEncoder` (conv + 6 `ADCBlock`s) | `(B, T', 256)` |
+| EEG tower (trainable) | `(B, T, 64)` at 64 Hz | resample to 150 Hz, `EEGPatchEncoder` (strided conv, 150 Hz to 50 Hz), per-subject layer, `EEGEncoder` (conv + 6 `ADCBlock`s) | `(B, T', 256)` |
 | Audio tower | `(B, N)` at 16 kHz | frozen wav2vec 2.0 (XLSR-53, mean of hidden states 14 to 18), linear, LayerNorm | `(B, T', 256)` |
 
 Similarity between an EEG window `e` and an audio window `a` is the mean frame-wise cosine, scaled by a
 learnable temperature:
 
-`sim(e, a) = mean_t cos(e_t, a_t)`
-
-The per-subject layer (a learnt matrix per subject, identity at initialisation) lets the encoder absorb
-subject-specific spatial mixing. It is the only place subject identity enters the network. (The figure shows the
-`wav2vec2-base` sizes; the main run uses XLSR-53 with 1024-d hidden states, projected to the same 256-d.)
 
 ### Three pair types
 
@@ -61,7 +59,7 @@ Two optional extras are off by default: an AAD loss over the batch (`model.w_c3`
 attended-side classifier (`model.add_direction_classification`).
 
 KUL also supports a stricter swapped-attention variant (`data.swap_pairs: true`, see
-`config/config_contrastive_joint_swap.yaml`): the negatives are then the audio of the other talker of the
+`config/Stage1-Contrastive/config_contrastive_joint_swap.yaml`): the negatives are then the audio of the other talker of the
 same recorded mixture, at the anchor time and at the time-shifted positions.
 
 ### Data and splits
@@ -93,12 +91,12 @@ For a decision window, the model picks the talker whose audio embedding has the 
 the EEG embedding. No classifier is trained: this directly measures how selective the embedding is.
 Chance is 50 %.
 
-| Split | Dataset | 5 s | 10 s | 20 s |
+| Dataset | Split | 5 s | 10 s | 20 s |
 |---|---|---|---|---|
-| val | SparrKULee | 84.2 | 89.6 | 92.9 |
-| val | KUL | 73.5 | 78.1 | 82.9 |
-| test | SparrKULee | 85.0 | 90.1 | 92.5 |
-| test | KUL | 76.2 | 83.0 | 88.1 |
+| SparrKULee | val | 84.2 | 89.6 | 92.9 |
+|  | test | 85.0 | 90.1 | 92.5 |
+|  KUL | val | 73.5 | 78.1 | 82.9 |
+|  | test | 76.2 | 83.0 | 88.1 |
 
 Across the four KUL cross-trial splits (`4-1` to `4-4`) the encoder reaches an average of **75.6 / 78.8 / 87.1 %**
 on the test trials for 5 / 10 / 20 s windows, compared with 62.3 / 65.1 % at 5 / 10 s for TRUST-TSE
@@ -144,6 +142,17 @@ embeddings cluster by subject; at the final epoch the clusters are mixed. The ri
 identifying the subject from averaged embeddings (chance 6.2 %), which falls steadily over the epochs while the
 AAD accuracy rises. The encoder is learning to drop subject identity while keeping attention information.
 
+### Target speaker extraction: gated vs. ungated
+
+<p align="center"><img src="docs/figures/gated_ungated_table.png" width="800" alt="SI-SDR of the gated and ungated extractor for different EEG inputs"></p>
+
+SI-SDR (dB) of the output against the attended (att) and the interfering (int) speaker on the KUL windows, reported as
+val/test. "Gated" is the extractor with the pair head that closes the mask when the EEG does not belong to the mixture;
+"ungated" has no pair head. With real EEG both reach the same att (3.5 / 4.1-4.3 dB) and the gate raises int by about 4 dB (more leakage of the interferer).
+With zero or noise EEG the gated output is near-silent (about 0 dB for both speakers), while the ungated one still
+extracts a speaker. For unpaired EEG (another subject, or another trial) neither model separates the speakers, but the
+gate lifts both values by about 2-3 dB.
+
 ## Quick start
 
 ```bash
@@ -151,8 +160,8 @@ AAD accuracy rises. The encoder is learning to drop subject identity while keepi
 sbatch train_contrastive.sh
 
 # or directly
-python train/contrastive/train_contrastive.py --config config/config_contrastive_joint_v2.yaml [section.key=value ...]
-torchrun --standalone --nproc_per_node=2 train/contrastive/train_contrastive.py --config config/config_contrastive_joint_v2.yaml
+python train/contrastive/train_contrastive.py --config config/Stage1-Contrastive/config_contrastive_joint_v2.yaml [section.key=value ...]
+torchrun --standalone --nproc_per_node=2 train/contrastive/train_contrastive.py --config config/Stage1-Contrastive/config_contrastive_joint_v2.yaml
 ```
 
 Only the settings that change between runs are in the YAML configs (`train/contrastive/config.py` lists every
@@ -170,13 +179,54 @@ Each run writes to `train.out_dir`: `best.pt` (lowest validation `infonce_loss`)
 train_contrastive.sh        launch script (slurm)
 train/contrastive/          trainer.py, train_contrastive.py, config.py, diagnostics.py (plots), cos_map.py, embed_plot.py
 eval/contrastive/           eval_aad.py (legacy dataset path), eval_windows.sh
-model/                      contrastive_encoders.py, audio_encoder.py, contrastive_loss.py (losses), EEG modules
+model/TRACE/                contrastive_encoders.py, audio_encoder.py, contrastive_loss.py (losses), EEG modules, tse_model.py
 Data/                       pair_dataset.py (the pair groups), trial maps and splits
-config/                     YAML configs (config_contrastive_joint*.yaml)
+config/Stage1-Contrastive/  YAML configs of the contrastive pretraining
+config/Stage2-TSE/          YAML configs of the TSE stage
 docs/figures/               figures used in this README
 ```
 
 ## Coming next
 
-Using the pretrained EEG encoder inside a target-speaker-extraction model, with control experiments (paired,
-unpaired, zero and noise EEG) to check that the extractor really relies on the neural cue.
+Further control experiments for the extractor (more datasets and ablations of the pair head). The current controls
+(paired, unpaired, zero and noise EEG) are reported below and in *Target speaker extraction: gated vs. ungated*.
+
+## Target speaker extraction results
+
+The pretrained EEG encoder is used in an STFT-domain extractor (`train/tse`, `model/TRACE/tse_model.py`). Two variants
+are compared on the KUL mixtures with the real, paired EEG (5 s windows, 1152 windows per split):
+
+- **Ungated**: trained with the SI-SDR loss only (`tse_STFT_final`).
+- **Gated**: additionally trained with a pair head that closes the mask when the EEG does not belong to the
+  mixture (`tse_STFT_final_linear_pair-adv6-2`).
+
+| Model | Split | SI-SDR att (dB) | SI-SDR int (dB) | att − int (dB) | Decision acc. |
+|---|---|---|---|---|---|
+| Ungated | val | 3.48 | −13.24 | 16.72 | 73.2 % |
+| Ungated | test | 4.11 | −13.87 | 17.98 | 74.8 % |
+| Gated | val | 3.47 | −9.06 | 12.52 | 73.5 % |
+| Gated | test | 4.25 | −9.89 | 14.13 | 76.0 % |
+
+SI-SDR improvement over the mixture equals the att value (the mixture is at 0.0 dB). Decision accuracy is the share of
+windows whose output is closer to the attended than to the interfering speaker. The two variants extract the attended
+speaker equally well from real EEG; the gate's benefit shows on the control inputs (zero, noise, unpaired EEG), see the
+table above.
+
+### Scatter plots with and without the gate
+
+Each point is one window: x = SI-SDR against the attended speaker, y = SI-SDR against the interferer (blue: attended
+speaker extracted, orange: interferer extracted). The histogram above each panel is the density of the x values.
+Columns are the EEG inputs: real, zeros, noise, unpaired (another subject) and other-trial EEG.
+
+**Ungated** (`tse_STFT_final`), validation:
+
+<p align="center"><img src="docs/figures/tse_ungated_scatter_val_controls.png" width="900" alt="Ungated, validation"></p>
+
+**Gated** (`tse_STFT_final_linear_pair-adv6-2`), validation:
+
+<p align="center"><img src="docs/figures/tse_gated_scatter_val_controls.png" width="1100" alt="Gated, validation"></p>
+
+Test split: [ungated](docs/figures/tse_ungated_scatter_test_controls.png), [gated](docs/figures/tse_gated_scatter_test_controls.png).
+Without the gate the wrong-speaker windows sit at about −22 dB and the right ones at about +13 dB, also for zero and
+noise EEG. With the gate, the zero and noise outputs collapse to about 0 dB, and a share of the real-EEG windows (about
+20 %) is pulled towards 0 dB as well.

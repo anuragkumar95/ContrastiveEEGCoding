@@ -33,3 +33,4 @@ slurm-*
 # reports
 split_report.md
 misc/
+outputs/

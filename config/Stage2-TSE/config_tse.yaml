@@ -1,0 +1,78 @@
+# EEG-conditioned target speaker extraction (train_tse.py): STFT audio encoder, EEG fusion, magnitude mask + complex residual on the compressed mixture STFT.
+# Data settings (map, 5 s windows, SNR, EEG norm, splits) come from the contrastive checkpoint below; only differences are listed here.
+# (Restored from runs/tse_sisdr_stft_film/config.json, the config of the latest run.)
+enc_ckpt: runs/joint_KUL_SPARR_encoder_5_swap-eeg/epoch_026.pt     # frozen EEG tower (its z_eeg conditions the audio); its audio tower is used by audio_encoder: Wav2Vec2
+
+data:
+  val_ds: kul                        # datasets VALIDATED (val/<ds>/... metrics, val/sisdr_mean -> best.pt, val attention map). null = same as ds
+  test_ds: kul                       # datasets TESTED each epoch (test/<ds>/... metrics, test attention map). null = same as ds
+  ds: kul                            # training datasets: all = SparrKULee + KUL | sparr | kul | [sparr, kul]. Names are lowercase
+  map_csv: Data/joint_trial_map_final.csv   # train / val / test split column; the same file the contrastive stage used
+  seg_s: 5.0                         # window length (s); > 5: the frozen EEG tower runs on non-overlapping 5 s chunks whose outputs are concatenated along time
+  overlap_s: null                    # overlap between consecutive windows (s) = seg_s - hop: 0 = none, 2.5 = 50 %. null = use hop_s (below)
+  eval_hop_s: 1.0                    # hop of the val / test windows only (5 = non-overlapping); null = same as hop_s
+  hop_s: 1.0                         # hop of the train windows; null = the encoder config's hop_s (sparr 3 s, kul 3 s); a number or {sparr: 5.0, kul: 3.0}
+  swap_p: 0                          # train only: chance the item's EEG is hemisphere-mirrored (left <-> right electrodes); applied BEFORE channel dropout
+  ch_drop_p: 0                       # train only: chance an EEG window gets channel dropout
+  ch_drop_range: [1, 8]              # channels zeroed per dropped window (uniform, inclusive)
+  batch_size: 64                     # per GPU
+  num_workers: 4
+  overrides: {}                      # any other key of the encoder checkpoint's data config, e.g. {snr_db: [0, 0]}
+
+model:
+  C: 256                             # audio / fusion embedding width
+  N: 128                             # DPRNN width (one DPRNN path; the streams are concatenated on the channel axis and projected S*C -> N)
+  H: 128                             # LSTM hidden size
+  K: 16                              # DPRNN chunk length (frames), hop K / 2
+  n_blocks: 6
+  attn_heads: 1                      # heads of the cross-attention fusion
+  fusion: linear                       # EEG fusion: linear (EEG interpolated onto the audio frames, Conv1d(2 -> 1) per stream) | cross_attn (audio queries, EEG keys / values; attention maps are logged) | film (the EEG conditions a per-frame scale + shift of the mixture's audio latent; no attention maps)
+  enable_lagband: false             # cross_attn: restrict attention to EEG frames within [-lag_past, +lag_future] s of each audio frame
+  lag_past: 0.25
+  lag_future: 0.75
+  complex_res: true                # the decoder also predicts a complex (real, imaginary) residual added to magnitude * e^{j mixture phase}, zero-init; false = the mixture's phase only
+  fuse_kernel: 1                     # fusion: linear: time kernel of the per-stream Conv1d(2 -> 1) (odd)
+  phase_norm: true                   # phase mask (a, b) normalised to unit length: a pure rotation of the phase latent's complex pairs (false: also scales)
+  head_act: sigmoid                  # activation of the latent masks mag_head: sigmoid | none | relu
+  eval_hard_gate: true               # evaluation (val / test, eval_tse): binarise the mask gate, g = 1 if p >= 0.5 else 0 (training uses the soft p). Only for loss: sisdr+pair_ce
+  audio_encoder: STFT                # STFT (compressed magnitude / phase features, trained from scratch) | Wav2Vec2 (the contrastive audio tower of enc_ckpt, frozen, + a trainable projection; one stream)
+  power: 0.3                         # power-law compression of the STFT magnitude (the domain the masks act in)
+  pair_zfused: grad                  # z_fused as an input of the pair head, NOT detached: the BCE also reaches fuse / enc (off | detach | grad)
+  pair_gate_detach: false            # the gate g (sigmoid of the head logit) on the magnitude mask AND the complex residual: false = SI-SDR / adv / BCE all reach the head through g; true = g detached, only the BCE trains the head
+
+optim:
+  lr: 1.0e-4
+  wd: 1.0e-2
+  warmup_steps: 1000
+  clip: 5.0
+  amp: fp16                          # none | fp16 | bf16
+
+train:
+  epochs: 100
+  out_dir: ./runs/tse_sisdr_stft_film_pair_ce
+  seed: 0
+  resume: true                       # pick up <out_dir>/last.pt if present
+  steps_per_epoch: 500               # CAP: one epoch = min(the data's own epoch length in steps, 500); val / test, the attention maps and the epoch checkpoint come after each epoch
+  eval_max_batches: 0                # 0 = the full val / test set every epoch
+  loss: sisdr+pair_adv                       # sisdr = train on -SI-SDR only | sisdr+mse = -SI-SDR + MSE on the compressed STFT (magnitude, real + imaginary) | sisdr+pair_ce = -SI-SDR + BCE of a paired / unpaired classifier on the EEG-mixture coupling, whose sigmoid (detached) gates the magnitude (triplet dataset; unpaired EEG = any subject / trial, shifted >= unpaired_min_shift_s) | sisdr+pair_adv = sisdr+pair_ce + an adversarial term on the unpaired rows (loss_w_adv, adv_margin_db, adv_ramp_steps); g is trained by every loss term (not detached), the head also reads z_fused (magnitude + phase streams), g gates the complex residual too
+  loss_w_ce: 1.0                     # weight of the paired / unpaired BCE (loss: sisdr+pair_ce)
+  n_negs: 8                          # negatives per anchor EEG (train): each = zeros | gaussian noise | unpaired real EEG (time-locked or not) with equal probability; the real ones come from a stimulus that is neither the attended nor the interferer (KUL: not trial i nor i +- 4). Forwarded in minibatches of data.batch_size rows
+  loss_w_sisdr: 1.0                  # weight of -SI-SDR (dB)
+  loss_w_mag: 1.0                    # weight of the MSE on the compressed STFT magnitude (predicted vs reference source); used with sisdr+mse
+  loss_w_ri: 1.0                     # weight of the MSE on the compressed real + imaginary parts; used with sisdr+mse
+  loss_w_adv: 0.1                    # loss: sisdr+pair_adv: weight of the adversarial term on the unpaired rows: mean[relu(dSDR_att - m) + relu(dSDR_int - m)], dSDR = SI-SDR(out, source) - SI-SDR(mixture, source); 0 = off
+  adv_margin_db: 1.0                 # loss: sisdr+pair_adv, m: the improvement (dB) over the mixture tolerated on the unpaired rows
+  adv_ramp_steps: 1000               # loss_w_adv ramps linearly from 0 over this many steps
+  loss_w_mse: 0.0                   # loss: sisdr+pair_ce: weight of MSE(mag) + MSE(re) + MSE(im) on the paired rows (0 = off, MSE only logged)
+
+attn_map:
+  enabled: true                      # only with fusion: cross_attn
+  n_windows: 5                       # 5 contiguous non-overlapping windows of one fixed random val trial and one fixed random test trial
+  seed: 0
+
+wandb:
+  enabled: true
+  project: eeg-tse
+  entity: null                       # null = your default wandb entity
+  name: tse_sisdr_stft_ca_film_ce
+  tags: [tse, sisdr, cross-attn]

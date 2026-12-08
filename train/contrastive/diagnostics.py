@@ -17,7 +17,7 @@ import torch.nn.functional as F
 
 from cos_map import render_clusters, render_subject_map, render_subject_report, render_cos_matrix, render_cos_dists, N_SHIFTS
 from embed_plot import render_eeg_embeddings
-from model.contrastive_loss import frame_sim, SHIFT_EDGES, shift_key
+from model.TRACE.contrastive_loss import frame_sim, SHIFT_EDGES, shift_key
 
 
 class Diagnostics:
