@@ -34,6 +34,12 @@ import csv
 import json
 import os
 import sys
+import warnings
+
+os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")      # no HF Hub / transformers notices (unauthenticated-request warning, wav2vec2 LOAD REPORT, weight-loading bar); real errors still print
+os.environ.setdefault("HF_HUB_VERBOSITY", "error")
+os.environ.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+warnings.filterwarnings("ignore")                             # Python warnings (library deprecations etc.) are not printed
 
 import numpy as np
 import torch
@@ -43,6 +49,12 @@ from tqdm import tqdm
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 sys.path[:0] = [ROOT, os.path.join(ROOT, "train", "tse"), os.path.join(ROOT, "train", "contrastive")]   # repo root (Data, model), tse_utils / tse_config, config
 
+try:                                                          # the transformers logger is configured once it is imported
+    from transformers.utils import logging as hf_logging
+    hf_logging.set_verbosity_error()
+    hf_logging.disable_progress_bar()
+except ImportError:
+    pass
 from tse_utils import PAIR_LOSSES, build_tse, map_has_split, pair_density_figure, si_sdr, to_dev
 from tse_config import TSEConfig
 
