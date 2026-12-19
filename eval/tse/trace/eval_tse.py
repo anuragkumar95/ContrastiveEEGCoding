@@ -5,15 +5,16 @@ Every window of the val / test split (per dataset) is run through the model once
   real      the real, paired (attended) EEG
   zeros     an all-zero EEG window                                           (= the channel mean after normalisation)
   noise     i.i.d. Gaussian noise, std --noise_std (1 = the scale of the normalised EEG)
-  unpaired  the EEG of ANOTHER window: a different subject, and a different stimulus than the mixture's attended one and its partner trial,
-            with its own subject id (a real EEG that has nothing to do with this audio)
-  other_trial the dataset's own unpaired EEG (the training negatives' real-EEG kind): from ANY subject / trial of the split whose stimulus is neither the attended nor the interferer, time-locked or not, seeded
+  unpaired_shift  the SAME recording (same subject, same trial) at a different time stamp: the window start is moved by 10-15 s (--shift_min / --shift_max), earlier or later, seeded
+  unpaired_trial  the SAME time stamp from a completely different recording: a trial id that differs from the window's own and from its swapped (interferer) trial, any subject, same split (val windows: val
+            donors, test: test), with the donor's own subject id. If the split holds no such trial of the evaluated dataset (the mixed KUL splits: only the trial and its swapped trial), the donor is a SparrKULee
+            recording of the same split
   swap      (optional) the same subject's EEG while listening to the INTERFERER (the swap augmentation pair)
 and for each: sisdr_att = SI-SDR(output, attended source), sisdr_int = SI-SDR(output, interferer).
-A model that uses the EEG should drop to chance (decision accuracy ~50%, att ~ int) on zeros / noise / unpaired / other_trial, and flip on swap.
+A model that uses the EEG should drop to chance (decision accuracy ~50%, att ~ int) on zeros / noise / unpaired_shift / unpaired_trial, and flip on swap.
 
 Paired / unpaired CLASSIFIER (checkpoints trained with train.loss = sisdr+pair_ce or sisdr+pair_adv; a binary head on the coupling between the EEG and the MIXTURE, logit = a c + b): its logit is recorded for every window and mode. The correct decision is "paired" for real and
-swap, "unpaired" for zeros, noise, unpaired and other_trial. The mask gate is recorded too: per window the gate that was applied (hard: 0 / 1 as chosen by --gate, soft: p), and per mode the share of open gates, the SI-SDRs of the windows
+swap, "unpaired" for zeros, noise, unpaired_shift and unpaired_trial. The mask gate is recorded too: per window the gate that was applied (hard: 0 / 1 as chosen by --gate, soft: p), and per mode the share of open gates, the SI-SDRs of the windows
 with an open and with a closed gate, and -- unless --no_open_ref -- the same windows with the gate forced open ("ungated"), so you see what the gate costs or buys (table
 "mask gate", summary.json "gate" per mode, CSV columns gate / sisdr_att_open / sisdr_int_open).
 Per mode: pair_acc (share of windows classified correctly, threshold p = 0.5), mean p, share called paired; for every
@@ -22,11 +23,11 @@ unpaired-type mode also the AUROC of the logit separating real from that mode (s
 Figures (per split): scatter_<split>.png (real EEG: x = sisdr_att, y = sisdr_int, one panel per dataset; below y = x = closer to the attended
 talker) and scatter_<split>_controls.png (rows = datasets, columns = modes).
 
-  python eval/tse/TRACE/eval_tse.py --ckpt runs/tse_sisdr/best.pt [--splits val test] [--modes real zeros noise unpaired] [--out_dir DIR] [section.key=value ...]
+  python eval/tse/trace/eval_tse.py --ckpt runs/tse_sisdr/best.pt [--splits val test] [--modes real zeros noise unpaired_shift unpaired_trial] [--out_dir DIR] [section.key=value ...]
 
 Settings (data.ds, data.seg_s, ...) come from the checkpoint's config; override with section.key=value, e.g. data.ds=sparr. The hop between the evaluated windows is
 --hop_s (default 5 s = non-overlapping windows for the 5 s window length), whatever hop the model was trained with. Writes <out_dir>/scatter_<split>[_controls].png, pair_p_<split>.png, windows_<split>.csv (one row per window and mode)
-and summary.json. Default modes: real zeros noise unpaired other_trial (with or without a pair head).
+and summary.json. Default modes: real zeros noise unpaired_shift unpaired_trial, the 5 scatter panels (with or without a pair head).
 """
 import argparse
 import csv
@@ -45,41 +46,65 @@ sys.path[:0] = [ROOT, os.path.join(ROOT, "train", "tse"), os.path.join(ROOT, "tr
 from tse_utils import PAIR_LOSSES, build_tse, map_has_split, pair_density_figure, si_sdr, to_dev
 from tse_config import TSEConfig
 
-ALL_MODES = ("real", "zeros", "noise", "unpaired", "other_trial", "swap")
+ALL_MODES = ("real", "zeros", "noise", "unpaired_shift", "unpaired_trial", "swap")
 BLUE, ORANGE = "blue", "orange"            # scatter / histogram colours: output closer to the attended source (att > int) / to the interferer (int > att)
 PAIRED_MODES = ("real", "swap")                     # the EEG goes with the mixture: the classifier should say paired
-UNPAIRED_MODES = ("zeros", "noise", "unpaired", "other_trial")      # it does not: the classifier should say unpaired
+MODE_LABEL = {"real": "Paired EEG", "zeros": "Zero EEG", "noise": "Gaussian-noise EEG", "swap": "Swap (EEG of the interferer)",       # figure labels only; summary.json / csv keep the mode names
+              "unpaired_shift": "Unpaired (time-shift)", "unpaired_trial": "Unpaired (other trial)"}
+UNPAIRED_MODES = ("zeros", "noise", "unpaired_shift", "unpaired_trial")      # it does not: the classifier should say unpaired
 
 
 # ------------------------------------------------------------------------------------------------------------ data
 class WithUnpaired(Dataset):
-    """Adds `eeg_other` / `subject_other` to every item (mode 'unpaired'): the EEG window (and subject id) of another window of the same split, drawn once (seeded)
-    among the anchors of a different subject whose stimulus is neither this window's attended stimulus nor its partner trial."""
+    """Adds the two real-EEG unpaired inputs to every item, both drawn once per window (seeded):
+       eeg_shift / subject_shift : the SAME recording (subject, trial) at a start moved by a uniform 10-15 s (shift_range), earlier or later, inside the usable EEG.
+       eeg_trial / subject_trial : the SAME start time from a different recording of the same split: trial id != the window's own and != its swapped trial (the trial of the interferer), any subject
+                                   (the donor's own subject id goes with its EEG). Donors of the evaluated dataset first; if the split has none (mixed KUL splits: only the trial and its swapped
+                                   trial), the SparrKULee recordings of the same split."""
 
-    def __init__(self, ds, seed=0):
-        self.ds = ds
-        rows = np.array([r for r, _ in ds.anchors])
-        subj = np.array([ds.m.subject[r] for r in rows])
-        stim = np.array([ds.m.stim[r] for r in rows])
-        part = np.array([ds.m.partner[r] for r in rows])
+    def __init__(self, ds, seed=0, shift_range=(10.0, 15.0)):
+        self.ds, self.seed, self.shift_range = ds, seed, tuple(shift_range)
+        m = ds.m
+        self.tid = m.trial.astype(str).to_numpy()
+        self.dset, self.subj, self.stim, self.part, self.use = (m[c].to_numpy() for c in ("dataset", "subject", "stim", "partner", "usable_s"))
+        self.rows = np.array([r for r, _ in ds.anchors])
+        self.starts = np.array([ds._start(r, sl) for r, sl in ds.anchors])
+        pool = ds._donor_rows                                             # the recordings of this split (any dataset)
         rng = np.random.default_rng(seed)
-        j = rng.integers(len(rows), size=len(rows))
-        for _ in range(200):                                   # redraw the few that are not valid (different subject, stimulus, partner)
-            bad = (subj[j] == subj) | (stim[j] == stim) | (stim[j] == part)
-            if not bad.any():
-                break
-            j[bad] = rng.integers(len(rows), size=int(bad.sum()))
-        assert not bad.any(), "could not find unpaired EEG windows (need >= 2 subjects and stimuli in the split)"
-        self.j = j
+        self.tr_row, self.sh_start = np.zeros(len(self.rows), int), np.zeros(len(self.rows))
+        for i, (r, t) in enumerate(zip(self.rows, self.starts)):
+            self.sh_start[i] = self._shifted_start(rng, r, t)
+            self.tr_row[i] = self._trial_donor(rng, pool, r, t)
+
+    def _shifted_start(self, rng, r, t):
+        lo, hi = self.shift_range
+        top = self.use[r] - self.ds.seg_s                                 # last valid start of this recording
+        for _ in range(100):
+            d = rng.uniform(lo, hi) * (1 if rng.random() < 0.5 else -1)
+            if 0.0 <= t + d <= top:
+                return float(t + d)
+        raise RuntimeError(f"no time-shifted window ({lo:g}-{hi:g} s) for recording {r} at t = {t:.2f} s (usable {self.use[r]:.1f} s)")
+
+    def _trial_donor(self, rng, pool, r, t):
+        excl = {self.tid[r]}
+        rb = self.ds.row_of.get((self.subj[r], self.part[r])) if self.part[r] else None              # the swapped (interferer) trial of the same subject
+        if rb is not None:
+            excl.add(self.tid[rb])
+        ok = (self.use[pool] >= t + self.ds.seg_s) & ~np.isin(self.tid[pool], list(excl))
+        cand = pool[ok & (self.dset[pool] == self.dset[r])]
+        if len(cand) == 0:                                                # no other trial of this dataset in the split: the SparrKULee recordings of the split
+            cand = pool[ok & (self.dset[pool] == "sparr")]
+        assert len(cand), f"no unpaired (other-trial) EEG for recording {r} at t = {t:.2f} s"
+        return int(cand[int(rng.integers(len(cand)))])
 
     def __len__(self):
         return len(self.ds)
 
     def __getitem__(self, i):
         item = self.ds[i]
-        r, slot = self.ds.anchors[self.j[i]]
-        item["eeg_other"] = self.ds._eeg(r, self.ds._start(r, slot))               # val / test: the slot edge, no jitter, no perturbation
-        item["subject_other"] = self.ds.sub_id[self.ds.m.subject[r]]
+        r, rs = self.rows[i], int(self.tr_row[i])
+        item["eeg_shift"], item["subject_shift"] = self.ds._eeg(r, float(self.sh_start[i])), self.ds.sub_id[self.subj[r]]
+        item["eeg_trial"], item["subject_trial"] = self.ds._eeg(rs, float(self.starts[i])), self.ds.sub_id[self.subj[rs]]          # val / test: no jitter, no perturbation
         return item
 
 
@@ -110,10 +135,10 @@ def eval_windows(model, loader, dev, amp_dtype, use_amp, max_batches, modes, noi
         eeg, sub = b["eeg"][ok], b["subject"][ok].long()
         inputs = {"real": (eeg, sub), "zeros": (torch.zeros_like(eeg), sub),
                   "noise": (noise_std * torch.randn(eeg.shape, device=dev, generator=gen), sub)}
-        if "unpaired" in modes:
-            inputs["unpaired"] = (b["eeg_other"][ok], b["subject_other"][ok].long())
-        if "other_trial" in modes:                                    # the dataset's own unpaired donor (any subject, a stimulus other than the attended / interferer, locked or not)
-            inputs["other_trial"] = (b["eeg_unp"][ok], b["subject_unp"][ok].long())
+        if "unpaired_shift" in modes:
+            inputs["unpaired_shift"] = (b["eeg_shift"][ok], b["subject_shift"][ok].long())
+        if "unpaired_trial" in modes:
+            inputs["unpaired_trial"] = (b["eeg_trial"][ok], b["subject_trial"][ok].long())
         if "swap" in modes:
             inputs["swap"] = (b["eeg_swap"][ok], sub)
         for m in modes:
@@ -122,8 +147,8 @@ def eval_windows(model, loader, dev, amp_dtype, use_amp, max_batches, modes, noi
             est, pl = (o[0].float(), o[1]) if pair_on else (o.float(), None)
             if pair_on:
                 out[m]["pair_logit"].append(pl.float().cpu())
-                pg = torch.sigmoid(pl.float())
-                out[m]["gate"].append(((pg >= getattr(model, "gate_threshold", 0.5)).float() if getattr(model, "hard_gate_eval", False) else pg).cpu())    # the gate that was applied to the masks
+                pg = torch.sigmoid(pl.float() / getattr(model, "gate_tau", 1.0))      # same temperature as TRACE.gate
+                out[m]["gate"].append(((pg >= getattr(model, "gate_threshold", 0.5)).float() if getattr(model, "hard_gate_eval", False) else model.clamp_gate(pg) if getattr(model, "gate_lo", None) is not None else pg).cpu())    # the gate that was applied to the masks
             if open_ref:                                          # the same windows with the gate forced open: what the separator does without the gate
                 model.force_gate = 1.0
                 with torch.autocast(dev.type, dtype=amp_dtype, enabled=use_amp):
@@ -158,7 +183,7 @@ def summarise(r):
 
 def pair_summary(res_mode, mode, real_logit=None):
     """Classifier statistics of one EEG mode from its per-window logits: pair_acc = share classified correctly (paired expected for real / swap, unpaired for
-    zeros / noise / unpaired / other_trial; threshold p = 0.5), p_mean, frac_called_paired, and for the unpaired-type modes auroc_vs_real = P(logit_real > logit_mode)
+    zeros / noise / unpaired_shift / unpaired_trial; threshold p = 0.5), p_mean, frac_called_paired, and for the unpaired-type modes auroc_vs_real = P(logit_real > logit_mode)
     over the same windows (ties count 1/2)."""
     lg = res_mode["pair_logit"]
     paired_expected = mode in PAIRED_MODES
@@ -189,7 +214,7 @@ def gate_summary(r, thr=0.5):
 
 def pair_hist_figure(res, split, modes, title):
     """Density of p = sigmoid(logit) per EEG mode, one panel per dataset (the figure is shared with train_tse.py's per-epoch wandb plot)."""
-    return pair_density_figure({n: {m: res[n][m]["pair_logit"] for m in modes} for n in res}, title, split)
+    return pair_density_figure({n: {MODE_LABEL.get(m, m): res[n][m]["pair_logit"] for m in modes} for n in res}, title, split)
 
 
 # ------------------------------------------------------------------------------------------------------------ plots
@@ -252,7 +277,7 @@ def controls_figure(res, split, modes, title):
     fig, axs = plt.subplots(len(names), len(modes), figsize=(4.2 * len(modes), 5.8 * len(names)), squeeze=False)
     for i, n in enumerate(names):
         for j, m in enumerate(modes):
-            draw_panel(axs[i, j], res[n][m], f"{split} | {n} | {m}", fs=9, hist_top=True)       # a density histogram of sisdr_att above every scatter
+            draw_panel(axs[i, j], res[n][m], f"{split} | {n} | {MODE_LABEL.get(m, m)}", fs=9, hist_top=True)       # a density histogram of sisdr_att above every scatter
     fig.suptitle(title, fontsize=11)
     fig.subplots_adjust(left=0.06, right=0.99, top=0.88 if len(names) == 1 else 0.93, bottom=0.11 if len(names) == 1 else 0.06, wspace=0.42, hspace=0.62)   # tight_layout ignores the appended axes
     return fig
@@ -264,14 +289,22 @@ def main():
     ap.add_argument("--ckpt", required=True, help="TSE checkpoint (best.pt / last.pt / epoch_###.pt of train_tse.py)")
     ap.add_argument("--splits", nargs="+", default=["val", "test"], choices=["val", "test", "train"])
     ap.add_argument("--modes", nargs="+", default=None, choices=list(ALL_MODES),
-                    help="EEG inputs to evaluate on the same mixtures (real is always included). Default: real zeros noise unpaired other_trial")
+                    help="EEG inputs to evaluate on the same mixtures (real is always included). Default: real zeros noise unpaired_shift unpaired_trial")
+    ap.add_argument("--shift_min", type=float, default=10.0, help="unpaired_shift: smallest time shift (s) of the window start (earlier or later, same recording)")
+    ap.add_argument("--shift_max", type=float, default=15.0, help="unpaired_shift: largest time shift (s)")
     ap.add_argument("--noise_std", type=float, default=1.0, help="std of the Gaussian-noise EEG (1 = the scale of the normalised EEG)")
     ap.add_argument("--seed", type=int, default=0, help="seed of the noise and of the unpaired-window draw")
     ap.add_argument("--no_open_ref", action="store_true", help="skip the extra forward with the gate forced open (the ungated reference of the gate table)")
-    ap.add_argument("--gate", choices=["hard", "soft"], default="hard",
-                    help="mask gate of a pair-head checkpoint (sisdr+pair_ce / sisdr+pair_adv) at evaluation: hard = binary, g = 1 if p >= 0.5 else 0 (default); soft = g = p as in training")
+    ap.add_argument("--gate", choices=["hard", "soft", "clamp"], default="hard",
+                    help="mask gate of a pair-head checkpoint (sisdr+pair_ce / sisdr+pair_adv) at evaluation: hard = binary, g = 1 if p >= 0.5 else 0 (default); soft = g = p as in training; "
+                         "clamp = g = clip((p - gate_lo) / (gate_hi - gate_lo), 0, 1), fully open from p >= gate_hi (no mixture leak), closed up to gate_lo")
+    ap.add_argument("--gate_lo", type=float, default=0.3, help="clamp gate: p <= this gives g = 0")
+    ap.add_argument("--gate_hi", type=float, default=0.7, help="clamp gate: p >= this gives g = 1")
     ap.add_argument("--gate_threshold", type=float, default=0.5,
                     help="hard gate: open (g = 1) iff p >= this value, else closed (g = 0); default 0.5. Also the open / closed split of the gate table (with --gate soft only that split changes)")
+    ap.add_argument("--gate_tau", type=float, default=1.0,
+                    help="temperature of the soft gate at evaluation: p = sigmoid(logit / tau), g = p; tau > 1 flattens the gate towards 0.5, tau < 1 sharpens it towards 0 / 1; default 1 = as in training. "
+                         "With --gate hard and the default threshold 0.5 it changes nothing (sigmoid(l / tau) >= 0.5 iff l >= 0); it only shifts a non-default --gate_threshold")
     ap.add_argument("--hop_s", type=float, default=5.0,
                     help="hop (s) between consecutive evaluated windows, for every split. 5 = NON-overlapping windows (with the 5 s window length); smaller = overlapping. Overrides the checkpoint's hop settings")
     ap.add_argument("--out_dir", default=None, help="default: <checkpoint dir>/eval_<checkpoint name>")
@@ -308,26 +341,30 @@ def main():
     enc.data.hop_s = a.hop_s                                          # and the train split, if requested
     if a.hop_s < enc.data.seg_s:
         print(f"note: hop {a.hop_s:g} s < window {enc.data.seg_s:g} s: the evaluated windows overlap by {enc.data.seg_s - a.hop_s:g} s", flush=True)
-    requested = a.modes or ["real", "zeros", "noise", "unpaired", "other_trial"]      # the same 5 panels with or without a pair head
+    requested = a.modes or ["real", "zeros", "noise", "unpaired_shift", "unpaired_trial"]      # the same 5 panels with or without a pair head
     modes = ["real"] + [m for m in dict.fromkeys(requested) if m != "real"]
-    want_shift = "other_trial" in modes
     split_names = {"val": cfg.dataset_names("val_ds"), "test": cfg.dataset_names("test_ds"), "train": cfg.dataset_names()}
-    sets = {sp: [(n, cfg.build_dataset(enc, sp, only=[n], unpaired=want_shift)) for n in split_names[sp]] for sp in a.splits
+    sets = {sp: [(n, cfg.build_dataset(enc, sp, only=[n])) for n in split_names[sp]] for sp in a.splits
             if sp != "test" or map_has_split(cfg.data.map_csv, "test")}
     ds0 = sets[next(iter(sets))][0][1]
     model = build_tse(cfg, enc, ds0.eeg_sr, ds0.audio_sr, dev)
+    assert a.gate_tau > 0, f"--gate_tau must be positive, got {a.gate_tau}"
     model.gate_threshold = a.gate_threshold
+    model.gate_tau = a.gate_tau
+    if a.gate == "clamp":
+        assert 0 <= a.gate_lo < a.gate_hi <= 1, f"need 0 <= --gate_lo < --gate_hi <= 1, got {a.gate_lo}, {a.gate_hi}"
+        model.gate_lo, model.gate_hi = a.gate_lo, a.gate_hi
     model.hard_gate_eval = a.gate == "hard"                           # only matters for checkpoints with the paired / unpaired classifier
     print(model.load_light_state_dict(state["model"]), f"| arch {cfg.arch} | epoch {state.get('epoch')} step {state.get('step')}", flush=True)
     amp_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "none": None}[cfg.optim.amp]
     use_amp = amp_dtype is not None and dev.type == "cuda"
-    tag = f"seg {ds0.seg_s:g}s, hop {ds0.hop_s}" + (f" | {a.gate} gate" if model.pair_gate else "")
+    tag = f"seg {ds0.seg_s:g}s, hop {ds0.hop_s}" + (f" | {a.gate} gate" + (f", tau {a.gate_tau:g}" if a.gate == "soft" and a.gate_tau != 1 else f", lo {a.gate_lo:g} hi {a.gate_hi:g}" if a.gate == "clamp" else "") if model.pair_gate else "")
 
     summary = {}
     for sp, dsets in sets.items():
         res = {}
         for n, ds in dsets:
-            wrapped = WithUnpaired(ds, a.seed) if "unpaired" in modes else ds
+            wrapped = WithUnpaired(ds, a.seed, (a.shift_min, a.shift_max)) if {"unpaired_shift", "unpaired_trial"} & set(modes) else ds
             loader = DataLoader(wrapped, cfg.data.batch_size, shuffle=False, num_workers=cfg.data.num_workers, pin_memory=dev.type == "cuda")
             tqdm.write(f"[{sp}] {n}: evaluating {len(ds)} windows x {len(modes)} EEG modes ({len(loader)} batches of {cfg.data.batch_size})")
             res[n] = eval_windows(model, loader, dev, amp_dtype, use_amp, a.max_batches, modes, a.noise_std, a.seed, desc=f"{sp} {n}", open_ref=not a.no_open_ref)

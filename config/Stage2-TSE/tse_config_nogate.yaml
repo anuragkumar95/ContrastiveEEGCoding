@@ -1,0 +1,50 @@
+# EEG-conditioned target speaker extraction, TRACE (no gate: train.loss sisdr). Train: torchrun --standalone --nproc_per_node=1 train/tse/train_tse.py --config config/Stage2-TSE/tse_config_nogate.yaml
+# Design (fixed): NeuroSpex waveform encoder / decoder on the power-compressed mixture -> EEG fusion at the encoder's fast rate -> NeuroHeed DPRNN -> ReLU mask on the encoder latent
+#   -> Linear + overlap-add decoder (the power-compressed waveform). EEG: frozen contrastive tower + a trainable residual MLP on its output. Free choice: model.fusion.
+# Default design of runs/tse_STFT_waveform_(4-1mix)_tempFiLMfus.
+# Only settings that DIFFER from the defaults in train/tse/tse_config.py are listed (plus the few you always have to choose, marked NECESSARY); every omitted key keeps its default.
+# Data settings not listed (5 s windows, SNR, EEG norm) come from the contrastive checkpoint.
+
+enc_ckpt: runs/joint_KUL_SPARR_encoder_4-1mix/best.pt     # NECESSARY: frozen EEG tower (+ the data config)
+
+data:
+  map_csv: Data/joint_trial_map_final_4-1_mix.csv
+  ds: kul                            # NECESSARY: training dataset (default 'all' = SparrKULee + KUL); val_ds / test_ds default to the same
+  val_ds: kul                        # datasets validated each epoch (val/<ds>/...; the mean val SI-SDR picks best.pt)
+  test_ds: kul                       # datasets tested each epoch
+  batch_size: 32                     # NECESSARY: windows per GPU
+  hop_s: 1.0                         # hop of the train windows (default: the encoder checkpoint's)
+  eval_hop_s: 1.0                    # hop of the val / test windows (default: same as hop_s)
+  audio_sr: 8000                     # mixture / sources at 8 kHz (the KUL stimuli are stored at 8 kHz): encoder frames 800 / s, ratio 16 to the EEG's 50 fps
+  int_swap_p: 0.5                    # train only: chance the interferer is replaced by a random other stimulus the subject heard (0 = off: the real partner only)
+
+model:
+  audio_encoder: Waveform            # NEW: 'Waveform' = NeuroSpex encoder / decoder + rate converters (default STFT)
+  wave_Nx: 256                       # encoder channels = DPRNN width at the fast rate
+  wave_L: 20                         # encoder kernel / decoder frame (samples), stride / hop 10: 16000 / 10 / 50 = 32 = the rate ratio the converters handle (must be a whole number)
+  rate_converters: false              # NEW: true = RateCompressor + RateExpander around the fusion (fusion at 50 fps); false = neither: EEG repeated 32x to 1600 fps, linear fusion with the encoder output, straight into the DPRNN
+  K: 100                             # DPRNN chunk (frames) at the fast rate (NeuroHeed: 100 = 62 ms), hop K / 2: ~160 chunks per 5 s
+  N: 64                              # NeuroHeed DPRNN bottleneck B (default 128); H (LSTM hidden, default 128) and n_blocks (R, default 6) as in NeuroHeed
+  
+  # Fusion params
+  fusion: temporal_film              # NECESSARY: EEG fusion: linear | cross_attn | film (default cross_attn) | temporal_film 
+  kernel_initialization: uniform     # temporal_film window init: uniform (1/K per weight) | lag (weights 5-10)
+  kernel_win_size: 16                # temporal_film window taps K (50 fps frames, 16 = 0-300 ms)
+  
+  # EEG projection after EEGTower
+  eeg_mlp: true                      # trainable residual MLP around the frozen EEG tower
+  
+optim:
+  lr: 2.0e-4                         # NECESSARY (default 5e-4)
+  lr_min: 4.0e-5
+
+train:
+  loss: sisdr                 # NECESSARY: sisdr | sisdr+pair_ce | sisdr+pair_adv
+  out_dir: runs/tse_waveform_(4-1mix)_nogate   # NECESSARY: checkpoints, log.jsonl and config.json; an existing last.pt is resumed
+  epochs: 100                        # default 30
+  steps_per_epoch: 500               # CAP on the epoch length in optimizer steps (default 0 = the data's own length)
+  train_eval_windows: 2000           # also evaluate this many fixed TRAIN windows like val / test each epoch (default 0 = off)
+
+wandb:
+  name: tse_waveform_(4-1mix)_nogate    # NECESSARY to tell runs apart
+  tags: [tse, sisdr, waveform, temporal-film]

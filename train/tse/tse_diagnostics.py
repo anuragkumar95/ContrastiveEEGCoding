@@ -18,7 +18,7 @@ class TSEDiagnostics:
         """Pick the fixed attention-map trial of every (split, dataset) once, seeded, so it is identical at every epoch (rank 0)."""
         a = self.cfg.attn_map
         self.map_sets = {}
-        if not (a.enabled and self.main and (self.cfg.arch == "neurospex" or self.cfg.model.fusion == "cross_attn")):   # TRACE with FiLM / linear fusion has no attention to plot
+        if not (a.enabled and self.main and (self.cfg.arch == "neurospex" or (self.cfg.arch == "TRACE" and self.cfg.model.fusion == "cross_attn"))):   # TRACE with FiLM / linear fusion, and M3ANet, have no attention to plot
             return
         for i, sp in enumerate(s for s in ("val", "test") if s in self.eval_sets):
             for j, n in enumerate(self.split_names[sp]):

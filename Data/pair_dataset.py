@@ -8,7 +8,7 @@ An anchor is one EEG window of subject s listening to stimulus A at time t (plus
   time_shift    same subject s, same trial, times t, t+d_1 .. t+d_5            time offset   (5): EEG_s(t_k) vs audio_A(t_k)
   attn_swap     same subject s, same time t, stimuli A, X_1 .. X_5             attention     (<= 5): EEG_s(X_k) vs audio_Xk(t)
   sub_inv     TRIPLETS: anchor EEG_s(A, t); +ve_k (k = 1..5): EEG of another subject x_k on the SAME trial A at t; -ve_k: EEG of the same
-         subject x_k on a DIFFERENT trial X_k at t (X_1 = the interferer B when x_k heard it)  -> triplet loss, see model/TRACE/contrastive_loss.py
+         subject x_k on a DIFFERENT trial X_k at t (X_1 = the interferer B when x_k heard it)  -> triplet loss, see model/trace/contrastive_loss.py
 
 Every anchor carries its own group of up to 6 (x_k, y_k) pairs; member 0 is the anchor's own pair. Diagonal pairs are positives,
 off-diagonal pairs negatives, so each anchor gets a symmetric InfoNCE over its 6 x 6 similarity matrix; a task loss is the mean over
@@ -164,6 +164,24 @@ class PairDataset(Dataset):
                 self.row_of[(r.subject, r.stim)] = i
         self.heard = {s: {self.m.stim[i] for i in rows} for s, rows in self.by_sub.items()}
         self.users = {a: {self.m.subject[i] for i in rows} for a, rows in self.by_stim.items()}
+        self._index_partners()
+
+    def _index_partners(self):
+        """Resolve the swap partner of every row by trial id, across ALL splits: self.partner_row (-1: no partner).
+        The partner trial is the other talker's trial of the same subject (KUL: trial i <-> i+4). Only its AUDIO is ever read through this
+        lookup (the interferer / swapped-attention window); its EEG never is, so a split's losses stay on that split's own EEG."""
+        trial_row = {}
+        for i, r in enumerate(self.m.itertuples()):
+            key = (r.subject, str(r.trial))
+            assert key not in trial_row, f"trial id {key} is not unique in the map"
+            trial_row[key] = i
+        stim_trial = {(r.subject, r.stim): str(r.trial) for r in self.m.itertuples()}
+        self.partner_row = np.full(len(self.m), -1, dtype=np.int64)
+        if "partner" in self.m.columns:
+            for i, r in enumerate(self.m.itertuples()):
+                t = stim_trial.get((r.subject, r.partner)) if r.partner != "" else None
+                if t is not None:
+                    self.partner_row[i] = trial_row[(r.subject, t)]
 
     def _build_anchors(self, dataset_filter):
         """Build self.anchors = (row, slot start in s): consecutive hop-spaced slots of every usable trial, leaving room for time shifts.
@@ -174,7 +192,7 @@ class PairDataset(Dataset):
         for i, r in enumerate(self.m.itertuples()):
             if r.usable_s < self.seg_s + 2 * self.dmin or not self._in_split[i] or (keep and r.dataset not in keep):
                 continue
-            if self._has_partner(i) and (r.subject, self.m.partner[i]) not in self.row_of:      # KUL: only trial i with its swap trial i+4 (or i-4)
+            if self._has_partner(i) and self.partner_row[i] < 0:      # KUL: only trial i with its swap trial i+4 (or i-4), looked up by trial id in any split
                 continue
             hop = self._hop(i)
             self.anchors += [(i, j * hop) for j in range(int((r.usable_s - self.seg_s) // hop) + 1)]
@@ -337,11 +355,28 @@ class PairDataset(Dataset):
            Interferer stimulus names, list of str
         """
         s, A = self.m.subject[row], self.m.stim[row]
-        if "partner" in self.m.columns and self.m.partner[row] != "":
-            pool = [self.m.partner[row]]
-        else:
-            pool = [B for B in self.heard[s] if B != A and (not self.diff_spk or self.spk[B] != self.spk[A])]
-        return [B for B in pool if (s, B) in self.row_of and self.m.usable_s[self.row_of[(s, B)]] >= t + self.seg_s]
+        if self.partner_row[row] >= 0:                    # real mixture: the partner trial's audio, whichever split it is in
+            return [self.m.partner[row]] if self.m.usable_s[self.partner_row[row]] >= t + self.seg_s else []
+        pool = [B for B in self.heard[s] if B != A and (not self.diff_spk or self.spk[B] != self.spk[A])]
+        own = [B for B in pool if (s, B) in self.row_of and self.m.usable_s[self.row_of[(s, B)]] >= t + self.seg_s]
+        return own or self._synthetic_interferers(row, t)
+
+    def _synthetic_interferers(self, row, t):
+        """List interferers for a single-talker anchor whose subject heard no other usable stimulus (SparrKULee val / test: one trial per subject):
+        any other stimulus of the same dataset, taken from whichever allowed recording holds it. Only its AUDIO is read (never its EEG).
+        ARGS
+           row : row of self.m, int
+           t   : window start (s), float
+        Returns
+           Interferer stimulus names, sorted list of str
+        """
+        A, d = self.m.stim[row], self.m.dataset[row]
+        out = []
+        for B, rows in self.by_stim.items():
+            if B != A and (not self.diff_spk or self.spk[B] != self.spk[A]) and any(
+                    self.m.dataset[r] == d and self.m.usable_s[r] >= t + self.seg_s for r in rows):
+                out.append(B)
+        return sorted(out)
 
     def _pick_interferer(self, rng, row, t):
         """Pick an interferer, preferring one another subject heard together with A (usable by sub_inv).
@@ -356,7 +391,7 @@ class PairDataset(Dataset):
         if not cands:
             return None
         s, A = self.m.subject[row], self.m.stim[row]
-        shared = [b for b in cands if any(x != s and A in self.heard[x] for x in self.users[b])]
+        shared = [b for b in cands if any(x != s and A in self.heard[x] for x in self.users.get(b, ()))]
         pool = shared or cands
         return pool[rng.integers(len(pool))]
 
@@ -414,11 +449,21 @@ class PairDataset(Dataset):
         nA = self.audio_rms / rmsA if self.audio_rms else 1.0               # power-normalise
         if B is None:
             return wA, nA, np.zeros(self.n_aud_seg, np.float32)
-        wB = self._wav(self.row_of[(s, B)], t)
+        wB = self._wav(self._interferer_row(row, B), t)
         rmsB = self._rms(wB)
         nB = self.audio_rms / rmsB if self.audio_rms else 1.0
         gA, gB = mix_gains(rmsA * nA, rmsB * nB, self.stim_id[A], self.stim_id[B], t, self._snr(row), self.seed)
         return wA, float(gA * nA), (gB * nB * wB).astype(np.float32)
+
+    def _interferer_row(self, row, B):
+        """Return the row whose audio is the interferer B of an anchor: its partner trial (any split), the subject's own row of B, else any subject's row of B."""
+        if self.partner_row[row] >= 0:
+            return int(self.partner_row[row])
+        own = self.row_of.get((self.m.subject[row], B))
+        if own is not None:
+            return own
+        d = self.m.dataset[row]                                             # synthetic interferer: another subject's recording of B (audio only)
+        return next(r for r in self.by_stim[B] if self.m.dataset[r] == d)
 
     def _spaced_shifts(self, rng, t, usable, dmax):
         """Draw the time_shift offsets: dmin <= |shift| <= dmax, window inside the trial, any two at least dgap apart (by construction).
@@ -480,10 +525,10 @@ class PairDataset(Dataset):
         delta = torch.tensor(np.abs(np.asarray(times) - t), dtype=torch.float32)         # |shift| of each member from the anchor (member 0: 0)
         return eeg, audio, ok, delta, times, n_valid
 
-    def _swap_group(self, s, B, times, n_valid, audio_pos):
+    def _swap_group(self, row, B, times, n_valid, audio_pos):
         """Build the KUL swapped-attention negatives: the other talker B at t and at the time_shift offsets, at the attended audio's loudness.
         ARGS
-           s         : subject, str
+           row       : anchor row of self.m, int
            B         : other talker's stimulus, str
            times     : time_shift member start times, list of float
            n_valid   : number of valid time_shift negatives, int
@@ -493,10 +538,10 @@ class PairDataset(Dataset):
         """
         K = self.n_time_negs
         audio, ok = torch.zeros(1 + K, self.n_aud_seg), torch.zeros(1 + K, dtype=torch.bool)
-        r, ref = self.row_of[(s, B)], self._rms(audio_pos)
+        r, ref = self._interferer_row(row, B), self._rms(audio_pos)
         taus = [times[0]] + list(times[1:1 + K])
         for k, tau in enumerate(taus):
-            if k > n_valid or not self._long_enough(s, B, tau):
+            if k > n_valid or self.m.usable_s[r] < tau + self.seg_s:
                 continue
             w = self._wav(r, tau)
             audio[k], ok[k] = torch.from_numpy((w * (ref / self._rms(w))).astype(np.float32)), True
@@ -579,7 +624,7 @@ class PairDataset(Dataset):
         stim_eeg_s, stim_eeg_sp, stim_audio, ok_s, ok_sp = self._stimulus_group(s, sp, stims, t, audio_pos, load_sp=False)   # s' EEG no longer used
         trip_eeg_p, trip_eeg_n, trip_sub, trip_ok = self._triplet_group(rng, s, A, t, B)
         if swap:
-            swap_audio, swap_ok = self._swap_group(s, B, times, n_valid, audio_pos)
+            swap_audio, swap_ok = self._swap_group(row, B, times, n_valid, audio_pos)
         else:
             swap_audio, swap_ok = torch.zeros(1 + self.n_time_negs, self.n_aud_seg), torch.zeros(1 + self.n_time_negs, dtype=torch.bool)
         return dict(swap_audio=swap_audio, swap_ok=swap_ok, direction=int(self.direction[row]),

@@ -10,9 +10,11 @@ import torch.nn.functional as F
 from torch.utils.data import Sampler
 
 from Data.contrastive_dataset import mix_gains
-from model.TRACE.tse_model import EEGTSE, compress_mag, load_audio_tower, load_eeg_tower
+from model.trace.audio_modules import load_audio_tower
+from model.trace.tse_model import TRACE, load_eeg_tower
 
 
+BASELINES = ("neurospex", "m3anet")                   # archs trained from scratch on the raw waveform: no frozen contrastive encoder (enc_ckpt), no STFT, no pair head
 PAIR_LOSSES = ("sisdr+pair_ce", "sisdr+pair_adv")      # the loss modes with the paired / unpaired triplets, the pair head and the gate
 
 
@@ -28,6 +30,21 @@ def si_sdr(est, ref, eps=1e-8):
     est, ref = est - est.mean(-1, keepdim=True), ref - ref.mean(-1, keepdim=True)
     proj = (est * ref).sum(-1, keepdim=True) / (ref.pow(2).sum(-1, keepdim=True) + eps) * ref
     return 10 * torch.log10(proj.pow(2).sum(-1) / ((est - proj).pow(2).sum(-1) + eps) + eps)
+
+
+def info_nce_loss(eeg_feat, audio_feat, tau=0.1):
+    """InfoNCE between the EEG and the audio-mask feature vectors of a batch, as in the published M3ANet (util.info_nce_loss, vectorised): the positive of row i is row i of the other
+    modality (cosine similarity / tau), the negatives are the other rows of the batch; -mean(log(pos / (pos + sum of the negatives))).
+    ARGS
+       eeg_feat, audio_feat : (B, D) feature vectors
+       tau                  : temperature, float
+    Returns
+       Scalar loss
+    """
+    e, a = F.normalize(eeg_feat.float(), dim=-1), F.normalize(audio_feat.float(), dim=-1)
+    sim = torch.exp(e @ a.T / tau)                                 # (B, B), [i, j] = exp(cos(eeg_i, audio_j) / tau)
+    pos = sim.diagonal()
+    return -torch.log(pos / (pos + sim.sum(1) - pos)).mean()
 
 
 def to_dev(b, dev):
@@ -124,7 +141,7 @@ def adv_weight(t, ep, step, spe):
 
 
 def build_tse(cfg, enc, eeg_sr, audio_sr, dev):
-    """Build the extractor of cfg.arch: TRACE = EEGTSE with the frozen EEG tower (and audio tower when needed) of the contrastive checkpoint; neurospex = the NeuroSpex baseline.
+    """Build the extractor of cfg.arch: TRACE = the TRACE model with the frozen EEG tower (and the audio tower of the pair head in the pair modes) of the contrastive checkpoint; neurospex / m3anet = the baselines.
     ARGS
        cfg      : TSE config, TSEConfig
        enc      : contrastive config of the checkpoint with this config's data overrides, Config
@@ -132,7 +149,7 @@ def build_tse(cfg, enc, eeg_sr, audio_sr, dev):
        audio_sr : audio sampling rate (Hz), int
        dev      : device, torch.device
     Returns
-       The model on the device, EEGTSE or NeuroSpex
+       The model on the device, TRACE or NeuroSpex
     """
     if cfg.arch == "neurospex":                                    # baseline: raw waveform in, no EEG tower / STFT
         from model.neurospex.neurospex import NeuroSpex
@@ -144,39 +161,26 @@ def build_tse(cfg, enc, eeg_sr, audio_sr, dev):
             speech_decoder=dict(input_ch=n.Nx, frame_len=n.L, frame_hop=n.L // 2),
             spk_ext=dict(eeg_ch=n.Ny, speech_ch=n.Nx, n_ca_blocks=n.n_ca_blocks, n_ca_heads=n.n_ca_heads, tcn_channels=n.tcn_channels,
                          tcn_kernel_size=n.tcn_kernel_size, n_tcn_depth=n.n_tcn_depth, n_tcn_repeats=n.n_tcn_repeats, dropout=n.dropout, causal=n.causal)).to(dev)
-    assert cfg.arch == "TRACE", f"arch must be 'TRACE' or 'neurospex', got {cfg.arch!r}"
+    if cfg.arch == "m3anet":                                       # baseline: raw waveform + EEG at the audio rate; every length of the model comes from the data (window = seg_s * audio_sr)
+        import dataclasses
+        from model.m3anet.m3anet_tse import M3ANetTSE
+        return M3ANetTSE(n_audio=int(round(enc.data.seg_s * audio_sr)), audio_sr=audio_sr, **dataclasses.asdict(cfg.m3anet)).to(dev)
+    assert cfg.arch == "TRACE", f"arch must be 'TRACE', 'neurospex' or 'm3anet', got {cfg.arch!r}"
     m = cfg.model
     tower, _ = load_eeg_tower(cfg.enc_ckpt, eeg_sr, dev)
     pair_mode = cfg.train.loss in PAIR_LOSSES
-    atower = load_audio_tower(cfg.enc_ckpt, audio_sr, dev) if (m.audio_encoder == "Wav2Vec2" or pair_mode) else None     # shared by the Wav2Vec2 encoder and the pair head
-    model = EEGTSE(tower, d_eeg=enc.model.d, C=m.C, N=m.N, H=m.H, K=m.K, n_blocks=m.n_blocks, power=m.power, attn_heads=m.attn_heads,
-                  freeze_eeg=True, eeg_chunk_s=enc.tower_seg_s, audio_encoder=m.audio_encoder, audio_tower=atower if m.audio_encoder == "Wav2Vec2" else None, pair_audio_tower=atower if pair_mode else None, fusion=m.fusion, fuse_kernel=m.fuse_kernel, enable_lagband=m.enable_lagband, lag_past=m.lag_past, lag_future=m.lag_future,
-                  pair_gate=pair_mode, hard_gate_eval=m.eval_hard_gate, head_act=m.head_act, phase_norm=m.phase_norm, complex_res=m.complex_res, pair_dropout=m.pair_dropout, pair_zfused=m.pair_zfused, pair_gate_detach=m.pair_gate_detach, eeg_mlp=m.eeg_mlp, eeg_mlp_hidden=m.eeg_mlp_hidden).to(dev)
+    atower = load_audio_tower(cfg.enc_ckpt, audio_sr, dev) if pair_mode else None     # the frozen contrastive audio tower of the pair head
+    r = audio_sr / (m.wave_L // 2) / 50                            # encoder frames / s = audio_sr / (L / 2); the fusion brings them to the EEG's 50 fps
+    assert r >= 1 and abs(r - round(r)) < 1e-9, f"audio_sr / (wave_L / 2) / 50 = {r} must be a whole number >= 1 (audio_sr {audio_sr}, wave_L {m.wave_L}); e.g. 8 kHz and wave_L 20 give 16"
+    wave_ratio = int(round(r))
+    model = TRACE(tower, d_eeg=enc.model.d, N=m.N, H=m.H, K=m.K, n_blocks=m.n_blocks, power=m.power, attn_heads=m.attn_heads, eeg_chunk_s=enc.tower_seg_s, pair_audio_tower=atower,
+                  fusion=m.fusion, fuse_kernel=m.fuse_kernel, enable_lagband=m.enable_lagband, lag_past=m.lag_past, lag_future=m.lag_future, pair_gate=pair_mode, hard_gate_eval=m.eval_hard_gate,
+                  pair_dropout=m.pair_dropout, pair_zfused=m.pair_zfused, pair_gate_detach=m.pair_gate_detach, eeg_mlp_hidden=m.eeg_mlp_hidden, mask_setup=m.mask_setup, mask_eps=m.mask_eps,
+                  wave_Nx=m.wave_Nx, wave_L=m.wave_L, wave_ratio=wave_ratio,
+                  fuse_kwargs=dict(d_h=m.tf_d_h, gru_hidden=m.tf_gru_hidden, eeg_dropout=m.tf_eeg_dropout, bottleneck=m.tf_bottleneck, expand=m.tf_expand, K=m.kernel_win_size, init=m.kernel_initialization) if m.fusion == "temporal_film" else None).to(dev)
     model.dprnn.grad_ckpt = bool(m.grad_ckpt)
-    model.dec.in_norm, model.out_norm = bool(m.dec_in_norm), bool(m.out_norm)      # decoder scale control
     model.g_min = float(m.g_min)                                  # affine floor of the gate (pair modes)
     return model     # the paired / unpaired classifier exists only in that loss mode
-
-
-def stft_losses(S, tgt_wav, mix, stft, power):
-    """MSE between the estimate and the reference STFT in the compressed domain the masks act in (|Z / std|^power, original phase, std of the mixture).
-    ARGS
-       S       : estimate's complex STFT, tensor (B, F, T)
-       tgt_wav : reference waveforms, tensor (B, N)
-       mix     : mixtures, tensor (B, N)
-       stft    : STFT module of the model
-       power   : magnitude compression exponent, float
-    Returns
-       (l_mag, l_ri): MSE of the compressed magnitudes, MSE of real plus imaginary parts; scalar tensors
-    """
-    std = mix.float().std(-1).clamp_min(1e-5)[:, None, None]
-    with torch.no_grad():
-        T = stft(tgt_wav)
-        mt = compress_mag(T, std, power)
-        Ct = torch.polar(mt, T.angle())
-    mp = compress_mag(S, std, power)
-    Cp = torch.polar(mp, S.angle())
-    return F.mse_loss(mp, mt), F.mse_loss(Cp.real, Ct.real) + F.mse_loss(Cp.imag, Ct.imag)
 
 
 def map_has_split(map_csv, name):
@@ -313,9 +317,9 @@ def neurospex_attention_figure(model, ms, dev, title):
 
 @torch.no_grad()
 def attention_figure(model, ms, dev, title):
-    """Plot the cross-attention of the fixed windows as one block-diagonal map per stream (magnitude / phase, or wav2vec2).
+    """Plot the cross-attention of the fixed windows as one block-diagonal map (the single audio stream).
     ARGS
-       model : TSE model, EEGTSE
+       model : TSE model, TRACE
        ms    : fixed windows from build_map_set, dict
        dev   : device, torch.device
        title : figure title, str
@@ -327,12 +331,12 @@ def attention_figure(model, ms, dev, title):
     import matplotlib.pyplot as plt
     model.eval()
     est, attn = model(ms["mix"].to(dev), ms["eeg"].to(dev), ms["sub"].to(dev), return_attn=True)   # fp32
-    attn = attn.float().cpu().numpy()                                    # (n, S, T_aud, T_eeg), S = 2 (STFT) or 1 (Wav2Vec2)
+    attn = attn.float().cpu().numpy()                                    # (n, 1, T_aud, T_eeg) at the encoder's fast rate
     n, S, Ta, Te = attn.shape
     sdr = si_sdr(est.float(), ms["tgt"].to(dev)).mean().item()
     fig, axs = plt.subplots(1, S, figsize=(7 * S, 6.8), squeeze=False)
     axs = axs[0]
-    for i, name in enumerate(("magnitude", "phase") if S == 2 else ("wav2vec2",)):
+    for i, name in enumerate(("audio",)):
         big = np.zeros((n * Ta, n * Te), dtype=np.float32)                  # off-diagonal blocks = 0
         for k in range(n):
             big[k * Ta:(k + 1) * Ta, k * Te:(k + 1) * Te] = attn[k, i]
@@ -340,7 +344,7 @@ def attention_figure(model, ms, dev, title):
         for k in range(1, n):
             axs[i].axhline(k * Ta - 0.5, color="k", lw=0.3)
             axs[i].axvline(k * Te - 0.5, color="k", lw=0.3)
-        axs[i].set_title(f"{name} stream"); axs[i].set_xlabel("EEG frame (key), 50 fps"); axs[i].set_ylabel("audio frame (query), 50 fps")
+        axs[i].set_title(f"{name} stream"); axs[i].set_xlabel("EEG frame (key), 50 fps"); axs[i].set_ylabel("audio frame (query), encoder rate")
         fig.colorbar(im, ax=axs[i], fraction=0.046, pad=0.02)
     fig.suptitle(f"{title}\nSI-SDR of these windows {sdr:.2f} dB", fontsize=9)
     fig.tight_layout()

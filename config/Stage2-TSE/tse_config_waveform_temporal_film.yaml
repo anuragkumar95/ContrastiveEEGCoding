@@ -1,0 +1,67 @@
+# EEG-conditioned TSE with the NeuroSpex WAVEFORM audio encoder / decoder (model.audio_encoder: Waveform; model/trace/wave_modules.py), EEG fusion = TemporalFiLMFusion (fusion: temporal_film, see tf_* below).
+#   power-compressed mixture -> Conv1d encoder (1600 frames/s) -> [fusion: compressor -> 50 fps -> bi-GRU on (mixture, windowed EEG) -> gamma / beta -> 1600 fps FiLM on the fast-rate latent] -> DPRNN -> mask on the encoder latent -> gate -> Linear + overlap-add decoder
+#   = the POWER-COMPRESSED waveform. train.sisdr_domain: compressed scores that output against the power-compressed reference (val / test / eval_tse still score the decompressed waveform).
+# Loss modes: sisdr+pair_adv (as set below) or plain sisdr (train.loss=sisdr on the command line; the pair-head / negatives / adv keys are then ignored). sisdr+mse is NOT supported with this encoder (no STFT estimate).
+# Logs the EEG window weights (C=tf_d_h, K=kernel_win_size) as an image every epoch: <out_dir>/fusion_window/epoch_NNN.png (+ .npy), wandb film/window.
+# NOT RUN YET: the DPRNN works on ~8000 frames per 5 s window, so memory and step time are far above the STFT model: start with a small data.batch_size and keep grad_ckpt on.
+# EEG-conditioned target speaker extraction (train_tse.py): STFT audio encoder + linear EEG fusion, magnitude mask + complex residual, a pair head whose gate scales both.
+# Only settings that DIFFER from the defaults in tse_config.py are listed (plus the few you always have to choose, marked NECESSARY).
+# Data settings not listed (5 s windows, SNR, EEG norm, splits) come from the contrastive checkpoint; every omitted key keeps its default.
+
+# ---- NECESSARY: no usable default ---------------------------------------------------------------------------------------------------------------
+#enc_ckpt: runs/joint_KUL_SPARR_encoder_5_swap-eeg/epoch_026.pt     # frozen EEG tower (+ the data config); required
+enc_ckpt: runs/joint_KUL_SPARR_encoder_4-1mix/best.pt 
+
+data:
+  map_csv: Data/joint_trial_map_final_4-1_mix.csv
+  ds: kul                            # NECESSARY: training dataset (default 'all' = SparrKULee + KUL); val_ds / test_ds default to the same
+  val_ds: kul                        # datasets validated each epoch (val/<ds>/..., val/sisdr_mean picks best.pt)
+  test_ds: kul                       # datasets tested each epoch
+  batch_size: 4                      # NECESSARY: windows per GPU. Also the size of the minibatches the negatives are forwarded in
+  hop_s: 1.0                         # hop of the train windows (default: the encoder checkpoint's)
+  eval_hop_s: 1.0                    # hop of the val / test windows (default: same as hop_s)
+  swap_p: 0.25                          # hemisphere-mirroring augmentation off (default 0.25)
+  ch_drop_p: 0.1                       # channel dropout off (default 0.1)
+
+model:
+  audio_encoder: Waveform            # NEW: 'Waveform' = NeuroSpex encoder / decoder + rate converters (default STFT)
+  wave_Nx: 256                       # encoder channels = DPRNN width at the fast rate
+  wave_L: 20                         # encoder kernel / decoder frame (samples), stride / hop 10: 16000 / 10 / 50 = 32 = the rate ratio the converters handle (must be a whole number)
+  rate_converters: false              # must stay false for temporal_film: the fusion keeps the fast-rate latent and has its own compressor; (true = RateCompressor + RateExpander around the fusion; false = neither: EEG repeated 32x to 1600 fps with linear fusion) output, straight into the DPRNN
+  K: 100                             # DPRNN chunk (frames) at the fast rate (NeuroHeed: 100 = 62 ms), hop K / 2: ~160 chunks per 5 s
+  N: 64                              # NeuroHeed DPRNN bottleneck B (default 128); H (LSTM hidden, default 128) and n_blocks (R, default 6) as in NeuroHeed
+  # separator = NeuroHeed's DPRNN (GroupNorm, 1x1 bottleneck, R dual-path blocks, PReLU, 1x1 conv, ReLU mask): head_act / phase_norm / DPRNN_setup do not apply
+  fusion: temporal_film              # NECESSARY: EEG fusion: linear | cross_attn | film | temporal_film (default cross_attn)
+  kernel_initialization: uniform     # temporal_film window init: uniform (1/K per tap) | lag (taps 5-10)
+  kernel_win_size: 16                # temporal_film window taps K (50 fps frames, 16 = 0-300 ms)
+  tf_d_h: 64                         # width of the EEG / mixture projections (the window conv has this many channels)
+  tf_gru_hidden: 64                  # GRU hidden size per direction (bottleneck)
+  eeg_mlp: true                      # trainable residual MLP around the frozen EEG tower
+  eeg_mlp_pos: after                 # NEW: after = on the tower's output z_eeg (256-d), before = on the raw 64 EEG channels (default, as in tse_config_STFT_final2.yaml)
+  grad_ckpt: true                    # DPRNN gradient checkpointing on: the fast-rate DPRNN is memory-hungry
+  # pair head: classifier on (mixture, open output, EEG) whose sigmoid gates BOTH the magnitude mask and the complex residual (g = 0 -> the mixture)
+  pair_dropout: 0.2                  # dropout of the head
+  pair_zfused: grad                  # z_fused as an input of the head: off | detach | grad (grad: BCE also reaches fuse / enc)
+  pair_gate_detach: true             # true: g carries no gradient, only the BCE trains the head; false: SI-SDR / adv reach it through g
+  g_min: 0.01                        # gate floor: g = 0.01 + 0.99 sigmoid(logit) in training; eval_hard_gate (default false) binarises it in val / test
+  mask_setup: geometric                 # how g acts on the mask: linear = z_enc + g (z_masked - z_enc) | geometric = z_enc * mask^g
+  mask_eps: 1.0e-3                   # geometric: smooth floor of the log of the mask; REQUIRED > 0 here (the ReLU mask can be exactly 0)
+
+optim:
+  lr: 2.0e-4                         # NECESSARY (default 5e-4)
+  accum_steps: 4                     # micro-batches per optimizer step: effective batch = batch_size x GPUs x accum_steps; warmup_steps / steps_per_epoch count optimizer steps
+
+train:
+  sisdr_domain: compressed           # NEW: the training SI-SDR (and train/* logs) on the power-compressed estimate vs the power-compressed reference; wave = the decompressed waveform (default)
+  loss: sisdr               # NECESSARY: sisdr | sisdr+mse | sisdr+pair_ce (SI-SDR + BCE of the pair head, gated output) | sisdr+pair_adv (+ the adversarial term on the negatives)
+  out_dir: ./runs/tse_temporal_film_waveform_uniform_(4-1mix)   # NECESSARY: checkpoints, log.jsonl and config.json; an existing last.pt is resumed
+  epochs: 100                        # default 30
+  steps_per_epoch: 500               # CAP on the epoch length in optimizer steps (default 0 = the data's own length)
+  train_eval_windows: 2000           # also evaluate this many fixed TRAIN windows like val / test each epoch (default 0 = off)
+  n_negs: 8                          # negatives per anchor EEG: zeros | noise | unpaired real EEG (locked or not), 1/3 each; real ones from stimuli other than the attended / interferer
+  loss_w_adv: 0.01                    # weight of the adversarial term on the negatives (default 0 = off); mean[relu(|dSDR_att| - m) + relu(|dSDR_int| - m)], m = adv_margin_db (1 dB)
+  adv_ramp_steps: 0                  # 0 = full weight from step 0 (default: a 1000-step ramp)
+
+wandb:
+  name: tse_temporal_film_waveform_uniform_(4-1mix)      # NECESSARY to tell runs apart
+  tags: [tse, sisdr, waveform, linear-fusion, pair-adv, pair-head-seq]

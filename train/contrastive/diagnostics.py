@@ -17,7 +17,7 @@ import torch.nn.functional as F
 
 from cos_map import render_clusters, render_subject_map, render_subject_report, render_cos_matrix, render_cos_dists, N_SHIFTS
 from embed_plot import render_eeg_embeddings
-from model.TRACE.contrastive_loss import frame_sim, SHIFT_EDGES, shift_key
+from model.trace.contrastive_loss import frame_sim, SHIFT_EDGES, shift_key
 
 
 class Diagnostics:
@@ -361,10 +361,14 @@ class Diagnostics:
         recs, seen = [], set()                                       # anchors with as many other-subject positives as the split offers
         for i, (row, slot) in enumerate(ds.anchors):
             s, A, t = ds.m.subject[row], ds.m.stim[row], float(slot)
-            if (A, slot) in seen or not ds.interferer_candidates(row, t):
+            if (A, slot) in seen:
                 continue
             seen.add((A, slot))
-            recs.append((i, sum(1 for x in ds.users[A] if x != s and ok(x, A, t))))
+            recs.append((i, sum(1 for x in ds.users[A] if x != s and ok(x, A, t)), bool(ds.interferer_candidates(row, t))))
+        with_int = [r for r in recs if r[2]]                          # prefer anchors with an interferer; fall back to any if the split has none
+        recs = [(i, n_) for i, n_, _ in (with_int or recs)]
+        if not recs:
+            return []
         want = min(4, max(n_ for _, n_ in recs))
         by_sub = {}                                                  # one anchor per subject first, repeats only if fewer than n subjects
         for i in rng.permutation([i for i, n_ in recs if n_ >= want]):
@@ -377,8 +381,11 @@ class Diagnostics:
             others = [x for x in ds.users[A] if x != s and ok(x, A, t)]
             cands = ds.interferer_candidates(row, t)
             pos_x = [others[j] for j in rng.permutation(len(others))[:4]]
-            Bs = [cands[j] for j in rng.permutation(len(cands))[:N_SHIFTS]]
-            sw = [(x, b) for b in cands for x in ds.users[b] if x != s and ok(x, b, t)]
+            cands = [b for b in cands if b in ds.users] or sorted(        # partner trial not in this split (its EEG lives elsewhere): use any other trial of the split
+                b for b, rs in ds.by_stim.items() if b != A and any(ds.m.dataset[r] == ds.m.dataset[row] for r in rs))
+            cands_own = [b for b in cands if (s, b) in ds.row_of]          # own EEG exists only on stimuli the subject heard (not on synthetic interferers)
+            Bs = [cands_own[j] for j in rng.permutation(len(cands_own))[:N_SHIFTS]]
+            sw = [(x, b) for b in cands for x in ds.users.get(b, ()) if x != s and ok(x, b, t)]
             sw = [sw[j] for j in rng.permutation(len(sw))[:N_SHIFTS]]
             deltas = [ds._delta(rng, t, ds.m.usable_s[row]) for _ in range(N_SHIFTS)]
             eeg = lambda who, stim: ds._eeg(ds.row_of[(who, stim)], t)

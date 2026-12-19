@@ -1,0 +1,40 @@
+# Audio auto-encoder probe (train/tse/train_ae.py): TSE audio encoder -> decoder alone, same data / time resolution / widths as the TSE runs.
+# Same keys as the TSE yaml (tse_config.py); only the ones the probe reads are listed: data.*, model.C / power / dec_in_norm, optim.*, train.epochs / steps_per_epoch / out_dir / train_eval_windows.
+enc_ckpt: runs/joint_KUL_SPARR_encoder_4-1mix/best.pt    # only for its data config (window length, SNR, audio_rms, ...); the EEG tower is not used
+
+data:
+  map_csv: Data/joint_trial_map_final_4-1_mix.csv
+  ds: kul                            # training audio: kul | all (SparrKULee + KUL). Val / test below are scored on KUL
+  val_ds: kul
+  test_ds: kul
+  batch_size: 16                     # windows on the single GPU
+  hop_s: 1.0
+  eval_hop_s: 1.0
+
+model:                               # as in the TSE run you want to probe
+  C: 256
+  power: 0.3
+  dec_in_norm: true
+  audio_decoder_type: polar  # decoder: reim = the TSE decoder (compressed Re / Im) | polar = softplus magnitude + input phase rotated by a predicted unit vector (--audio_decoder_type overrides)
+
+optim:
+  lr: 2.0e-4
+  warmup_steps: 1000
+  amp: fp16
+
+train:
+  out_dir: ./runs/ae_both_sisdr        # override per run, e.g. train.out_dir=runs/ae_mixture
+  loss: sisdr                    # sisdr = -SI-SDR only | sisdr+mse = -SI-SDR + MSE of the compressed magnitude, real and imaginary parts (the ae_both run used sisdr)
+  loss_w_sisdr: 1.0                  # weight of -SI-SDR (dB)
+  loss_w_mag: 1.0                    # weight of MSE(compressed magnitude)
+  loss_w_ri: 1.0                    # weight of MSE(Re) + MSE(Im) of the compressed STFT
+  epochs: 50
+  steps_per_epoch: 500
+  log_every: 1                      # wandb train curves (sisdr, loss, mse_mag, mse_ri, mse, lr) every this many optimizer steps (--log_every on the command line overrides it)
+  train_eval_windows: 1000           # fixed train windows scored like val / test (generalisation gap)
+
+wandb:
+  enabled: true                      # false (wandb.enabled=false on the command line) = no wandb; a wandb failure never stops training
+  project: eeg-tse-ae
+  name: ae_both_phase_res                      # default: the basename of train.out_dir
+  tags: [ae, audio-encoder-decoder, stft]
