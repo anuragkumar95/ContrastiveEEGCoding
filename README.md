@@ -167,7 +167,7 @@ torchrun --standalone --nproc_per_node=2 train/contrastive/train_contrastive.py 
 Only the settings that change between runs are in the YAML configs (`train/contrastive/config.py` lists every
 option and its default). Command-line overrides use `section.key=value`, e.g. `optim.lr=3e-4`.
 
-Each run writes to `train.out_dir`: `best.pt` (lowest validation `infonce_loss`), `last.pt` (resume point),
+Each run writes to `train.out_dir`: `best.pt` (highest validation `aad_acc`), `best_loss.pt` (lowest validation `infonce_loss`), `last.pt` (resume point),
 `log.jsonl`, `config.json`, and per-epoch diagnostics (`cos_sim_maps/`, `clusters/`, `subject_maps/`,
 `eeg_embeddings/`, `time_shift/`). Metrics are logged to wandb as `train/*` per step and `val/<dataset>/*`,
 `test/<dataset>/*` per epoch: `infonce_loss`, `infonce_loss_{time_shift,attn_swap,sub_inv}`,
@@ -179,7 +179,8 @@ Each run writes to `train.out_dir`: `best.pt` (lowest validation `infonce_loss`)
 train_contrastive.sh        launch script (slurm)
 train/contrastive/          trainer.py, train_contrastive.py, config.py, diagnostics.py (plots), cos_map.py, embed_plot.py
 eval/contrastive/           eval_aad.py (legacy dataset path), eval_windows.sh
-model/TRACE/                contrastive_encoders.py, audio_encoder.py, contrastive_loss.py (losses), EEG modules, tse_model.py
+model/trace/                contrastive_encoders.py, audio_modules.py (wav2vec2 tower + waveform encoder / decoder), eeg_modules.py (EEG patch encoder, EEG encoder, EEGTower), contrastive_loss.py (losses);
+                            TSE: tse_model.py (TRACE), dprnn.py, fusion.py
 Data/                       pair_dataset.py (the pair groups), trial maps and splits
 config/Stage1-Contrastive/  YAML configs of the contrastive pretraining
 config/Stage2-TSE/          YAML configs of the TSE stage
@@ -193,7 +194,12 @@ Further control experiments for the extractor (more datasets and ablations of th
 
 ## Target speaker extraction results
 
-The pretrained EEG encoder is used in an STFT-domain extractor (`train/tse`, `model/TRACE/tse_model.py`). Two variants
+The pretrained EEG encoder is used in an extractor (`train/tse`, `model/trace/tse_model.py`). The results below were obtained with the
+earlier STFT-domain version of the extractor (since removed); the current code is the waveform TRACE: the NeuroSpex waveform
+encoder / decoder, NeuroHeed's DPRNN with a ReLU mask on the encoder latent, the frozen EEG tower + a residual MLP, and a
+choice of EEG fusion (`model.fusion`: `temporal_film`, `film`, `linear`, `cross_attn`). Its two default designs are
+`config/Stage2-TSE/tse_config_nogate.yaml` (SI-SDR loss only) and `config/Stage2-TSE/tse_config_gate.yaml` (pair gate, `sisdr+pair_adv`,
+`mask_setup` `geometric` or `linear`). Two variants
 are compared on the KUL mixtures with the real, paired EEG (5 s windows, 1152 windows per split):
 
 - **Ungated**: trained with the SI-SDR loss only (`tse_STFT_final`).

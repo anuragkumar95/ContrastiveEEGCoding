@@ -9,15 +9,15 @@ Checkpoints in <train.out_dir>: best.pt (highest mean validation SI-SDR), last.p
 
 Loss (train.loss), SI-SDR is always on the paired (attended) rows:
   sisdr           -SI-SDR
-  sisdr+mse       -SI-SDR + MSE of the compressed STFT (magnitude, real + imaginary)
   sisdr+pair_ce   -SI-SDR + BCE of a pair head (EEG vs MIXTURE coupling says paired / unpaired); its sigmoid gates the output (g = 0 gives the mixture).
                   Rows per window: attended (1) and train.n_negs negative EEG windows (zeros | noise | unpaired real EEG), which only feed the BCE
   sisdr+pair_adv  sisdr+pair_ce plus an adversarial term: on the negative rows the output must stay the mixture (+ margin)
+  sisdr+nce       (arch m3anet) -SI-SDR + train.loss_w_nce * InfoNCE between the EEG and the audio-mask feature vectors of the batch (train.nce_tau)
 
-wandb (rank 0). train/*: sisdr (= sisdr_att), sisdr_int, loss, loss_mag_mse, loss_ri_mse, mse, lr, and in the pair modes pair_ce, pair_acc, pair_p_real, ...;
-every optimizer step, x = step. val/<ds>/*, test/<ds>/*, train_eval/*: sisdr, sisdr_att, sisdr_int, sisdri, mse, mse_mag, mse_ri, decision_acc
-(share of windows with sisdr_att > sisdr_int, chance 0.5) and the pair-head stats, per dataset and (val|test)/<metric>_mean over datasets; every epoch,
-x = epoch (0-based index). val/sisdr_mean selects best.pt. Images: <split>/attn_map, <split>/scatter_controls, <split>/pair_p_density.
+wandb (rank 0). train/*: sisdr_att, sisdr_att_correct, sisdr_int, loss, lr, with sisdr+nce loss_nce (InfoNCE, unweighted), and in the pair modes pair_ce, pair_acc, pair_p_real, ...;
+every optimizer step, x = step. val/<ds>/*, test/<ds>/*, train_eval/*: sisdr_att, sisdr_att_correct (mean sisdr_att over the windows with sisdr_att > sisdr_int), sisdr_int, sisdri, decision_acc
+(share of windows with sisdr_att > sisdr_int, chance 0.5) and the pair-head stats, per dataset (no cross-dataset means); every epoch,
+x = epoch (0-based index). the mean val SI-SDR selects best.pt. Images: <split>/attn_map, <split>/scatter_controls, <split>/pair_p_density.
 data.batch_size is per GPU; evaluation is sharded over the ranks and all-reduced; wandb, checkpoints and plots are rank 0 only.
 Re-running the same command resumes from <out_dir>/last.pt.
 """
@@ -27,6 +27,7 @@ import math
 import os
 import shutil
 import time
+import uuid
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -43,8 +44,8 @@ from Data.contrastive_dataset import BalancedSampler
 from Data.tse_dataset import NEG_KINDS
 from tse_config import TSEConfig
 from tse_diagnostics import TSEDiagnostics
-from tse_utils import (PAIR_LOSSES, ShardSampler, add_negative_rows, add_unpaired_rows, adv_weight, build_tse, make_pairs, map_has_split,
-                       si_sdr, stft_losses, to_dev)
+from tse_utils import (BASELINES, PAIR_LOSSES, ShardSampler, add_negative_rows, add_unpaired_rows, adv_weight, build_tse, info_nce_loss, make_pairs,
+                       map_has_split, si_sdr, to_dev)
 
 
 @dataclass
@@ -63,9 +64,14 @@ class TSETrainer(TSEDiagnostics):
            cfg : full TSE config, TSEConfig
         """
         t, o = cfg.train, cfg.optim
-        assert t.loss in ("sisdr", "sisdr+mse") + PAIR_LOSSES, f"train.loss must be 'sisdr', 'sisdr+mse', 'sisdr+pair_ce' or 'sisdr+pair_adv', got {t.loss!r}"
-        assert cfg.enc_ckpt or cfg.arch == "neurospex", "set enc_ckpt (contrastive checkpoint)"
+        assert t.loss in ("sisdr", "sisdr+nce") + PAIR_LOSSES, f"train.loss must be 'sisdr', 'sisdr+nce', 'sisdr+pair_ce' or 'sisdr+pair_adv', got {t.loss!r}"
+        assert cfg.enc_ckpt or cfg.arch in BASELINES, "set enc_ckpt (contrastive checkpoint)"
+        assert t.sisdr_domain in ("wave", "compressed"), f"train.sisdr_domain must be 'wave' or 'compressed', got {t.sisdr_domain!r}"
+        assert t.sisdr_domain == "wave" or cfg.arch == "TRACE", "train.sisdr_domain 'compressed' needs arch TRACE (the model that outputs the power-compressed waveform)"
+        assert cfg.arch != "TRACE" or t.loss in ("sisdr",) + PAIR_LOSSES, f"arch TRACE trains with train.loss sisdr, sisdr+pair_ce or sisdr+pair_adv, got {t.loss!r}"
         assert cfg.arch != "neurospex" or t.loss == "sisdr", f"arch neurospex trains on -SI-SDR only (train.loss: sisdr), got {t.loss!r}"
+        assert cfg.arch != "m3anet" or t.loss in ("sisdr", "sisdr+nce"), f"arch m3anet trains on -SI-SDR (+ InfoNCE): train.loss sisdr or sisdr+nce, got {t.loss!r}"
+        assert t.loss != "sisdr+nce" or cfg.arch == "m3anet", "train.loss sisdr+nce needs arch m3anet (the alignment features)"
         self.cfg = cfg
         self.pair_mode = t.loss in PAIR_LOSSES
         # ---- fixed defaults (not in the config)
@@ -73,11 +79,11 @@ class TSETrainer(TSEDiagnostics):
         self.control_modes = ("real", "zeros", "noise", "unpaired")      # EEG conditions of the controls figure
         self.noise_std = 1.0                                             # std of the noise-EEG control
         self.eval_seed = 0                                               # same noise EEG at every epoch
-        self.bar_every, self.log_every = 10, 50                          # progress-bar postfix / console line every n micro-batches / steps
+        self.bar_every, self.log_every = 10, int(t.log_every)                          # progress-bar postfix / console line every n micro-batches / steps
         self.fig_dpi = 110
         self.keep_epoch_ckpts = True                                     # also keep epoch_NNN.pt every epoch
-        nsx = cfg.arch == "neurospex"                                    # the baseline logs only these to wandb: scalars (train every step, val / test every epoch) and the CA attention map
-        self.wandb_scalars = ("sisdr_att", "sisdr_int", "loss") if nsx else None
+        nsx = cfg.arch in BASELINES                                      # the baselines log only these to wandb: scalars (train every step, val / test every epoch) and the CA attention map
+        self.wandb_scalars = ("sisdr_att", "sisdr_att_correct", "sisdr_int", "loss", "lr", "loss_sisdr", "loss_nce") if nsx else None
         self.wandb_images = ("attn_map", "scatter_controls") if nsx else None
         self.eval_unpaired = self.pair_mode or nsx                       # val / test items also carry an unpaired EEG window (the 'unpaired' control)
         self.last_path = os.path.join(t.out_dir, "last.pt")
@@ -168,12 +174,15 @@ class TSETrainer(TSEDiagnostics):
         self.spe = min(n_loader, t.steps_per_epoch) if t.steps_per_epoch else n_loader           # optimizer steps per epoch
         total = t.epochs * self.spe
         warm = o.warmup_steps
+        floor = min(1.0, o.lr_min / o.lr)                                # the cosine decay never goes below lr_min (as a fraction of lr)
         self.sched = torch.optim.lr_scheduler.LambdaLR(
-            self.opt, lambda s: (s + 1) / warm if s < warm else 0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, total - warm))))
+            self.opt, lambda s: (s + 1) / warm if s < warm else max(floor, 0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, total - warm)))))
         self.amp_dtype = {"fp16": torch.float16, "bf16": torch.bfloat16, "none": None}[o.amp]
         self.use_amp = self.amp_dtype is not None and self.device.type == "cuda"
-        self.scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp and o.amp == "fp16")
-        self.net = DDP(self.model, device_ids=[self.local] if self.device.type == "cuda" else None, broadcast_buffers=False) \
+        scaler_on = self.use_amp and o.amp == "fp16"
+        self.scaler = torch.amp.GradScaler("cuda", enabled=scaler_on) if hasattr(torch.amp, "GradScaler") else torch.cuda.amp.GradScaler(enabled=scaler_on)    # torch.amp.GradScaler: torch >= 2.3
+        self.net = DDP(self.model, device_ids=[self.local] if self.device.type == "cuda" else None, broadcast_buffers=False,
+                       find_unused_parameters=bool(getattr(self.model, "find_unused_parameters", False))) \
             if self.ddp else self.model                                  # trains through `net`, evaluates `model`
         self.log(f"world={self.world} | trainable params {sum(p.numel() for p in self.params) / 1e6:.2f}M | train anchors {len(self.train_ds)} | "
                  f"steps/epoch {self.spe} | " + " | ".join(f"{sp} {[(e.name or sp, len(e.ds)) for e in v]}" for sp, v in self.eval_sets.items()))
@@ -218,23 +227,6 @@ class TSETrainer(TSEDiagnostics):
             o = net(mix, eeg, sub, **kw)
         return o[0].float(), o[1], (o[2].float() if pair else None)
 
-    def _stft_mse(self, S, tgt, mix, rows=None):
-        """Compressed-STFT MSE terms of the estimate (zeros for a model without STFT, e.g. NeuroSpex).
-        ARGS
-           S    : estimate's complex STFT or None, tensor (R, F, T)
-           tgt  : reference waveforms, tensor (R, N)
-           mix  : mixtures, tensor (R, N)
-           rows : optional bool mask of the rows to score, tensor (R,)
-        Returns
-           (l_mag, l_ri), scalar tensors
-        """
-        if S is None:
-            z = mix.new_zeros(())
-            return z, z
-        if rows is not None:
-            S, tgt, mix = S[rows], tgt[rows], mix[rows]
-        return stft_losses(S, tgt, mix, self.model.stft, self.cfg.model.power)
-
     def _build_rows(self, b):
         """Turn a batch into the rows of one micro-batch: attended rows plus (pair modes) negative rows, dropping windows without an interferer.
         ARGS
@@ -261,6 +253,8 @@ class TSETrainer(TSEDiagnostics):
         else:                                                            # a rank must still run forward / backward (DDP collectives): zero-weight loss
             w = 0.0
         unp = torch.zeros(len(mix), dtype=torch.bool, device=dev) if unp_rows is None else unp_rows
+        if att_rows is None:                                             # no pair mode: every row is an attended (real-EEG) row
+            att_rows = torch.ones(len(mix), dtype=torch.bool, device=dev)
         return SimpleNamespace(mix=mix, eeg=eeg, sub=sub, tgt=tgt, oth=oth, unp=unp, att_rows=att_rows, kind_rows=kind_rows, w=w)
 
     def _train_micro_batch(self, b, ep, boundary):
@@ -270,7 +264,7 @@ class TSETrainer(TSEDiagnostics):
            ep       : 0-based epoch index, int
            boundary : this micro-batch ends an accumulation cycle (the DDP all-reduce happens on its last backward), bool
         Returns
-           Namespace of detached results for logging: loss, l_mag, l_ri, l_pair, l_adv, sd_att, sd_int, sdr, sdr_int, unp, unp_cmp, att_rows, kind_rows, pair_logit, adv_kind, adv_w, w
+           Namespace of detached results for logging: loss, l_nce, l_pair, l_adv, sd_att, sd_int, sdr, sdr_int, unp, unp_cmp, att_rows, kind_rows, pair_logit, adv_kind, adv_w, w
         """
         t, m, d, dev, A, pair_mode = self.cfg.train, self.cfg.model, self.enc.data, self.device, self.A, self.pair_mode
         r = self._build_rows(b)
@@ -289,7 +283,7 @@ class TSETrainer(TSEDiagnostics):
         lbl_w = torch.where(unp, 1.0 / (n_cls * n_negr), 1.0 / (n_cls * (~unp).sum().clamp_min(1)))
         sd_att_l, sd_int_l, plog_l = {}, {}, {}
         zero = lambda: torch.zeros((), device=dev)
-        loss, l_pair, l_adv, l_mag, l_ri = zero(), zero(), zero(), zero(), zero()
+        loss, l_pair, l_adv, l_nce = zero(), zero(), zero(), zero()
         kind_sum, kind_cnt = torch.zeros(len(NEG_KINDS), device=dev), torch.zeros(len(NEG_KINDS), device=dev)
         order = (list(range(1, len(chunks))) + [0]) if (pair_mode and n_p > 0) else list(range(len(chunks)))    # the paired chunk goes LAST: it touches every trainable parameter (DDP)
         for pos, ci in enumerate(order):
@@ -297,29 +291,29 @@ class TSETrainer(TSEDiagnostics):
             if self.ddp:
                 self.net.require_backward_grad_sync = boundary and pos == len(order) - 1      # what DDP.no_sync() sets: all-reduce once, on the last backward of the boundary
             sl = slice(lo, hi)
-            est, S, pair_logit_c = self.forward_step(mix[sl], eeg[sl], sub[sl], pair=pair_mode, train=True)
-            sd_a = si_sdr(est, tgt[sl])                                  # vs the source the EEG indicates
+            est, _, pair_logit_c = self.forward_step(mix[sl], eeg[sl], sub[sl], pair=pair_mode, train=True)
+            if t.sisdr_domain == "compressed":                           # score the model's power-compressed estimate against the power-compressed references (no decompression in the loss path)
+                est_s, cmp = self.model.last_est_comp.float(), self.model.compress_like
+            else:
+                est_s, cmp = est, (lambda x, m: x)
+            sd_a = si_sdr(est_s, cmp(tgt[sl], mix[sl]))                  # vs the source the EEG indicates
             with torch.no_grad():
-                sd_i = si_sdr(est, oth[sl])                              # vs the competing source (report only)
+                sd_i = si_sdr(est_s, cmp(oth[sl], mix[sl]))              # vs the competing source (report only)
             pm, um = paired[sl], unp[sl]
             loss_c = zero()
             if pm.any():                                                 # separation losses on the PAIRED rows only
                 sdr_loss = -sd_a[pm].sum() / n_pair
-                if t.loss == "sisdr+mse":
-                    l_mag, l_ri = self._stft_mse(S, tgt[sl], mix[sl])
-                    loss_c = (t.loss_w_sisdr * sdr_loss + t.loss_w_mag * l_mag + t.loss_w_ri * l_ri) * w
-                elif pair_mode and t.loss_w_mse > 0:
-                    l_mag, l_ri = self._stft_mse(S, tgt[sl], mix[sl], pm)
-                    loss_c = (t.loss_w_sisdr * sdr_loss + t.loss_w_mse * (l_mag + l_ri)) * w
-                else:                                                    # the MSE terms are only computed for the log, outside the graph
-                    with torch.no_grad():
-                        l_mag, l_ri = self._stft_mse(S, tgt[sl], mix[sl], pm)
-                    loss_c = t.loss_w_sisdr * sdr_loss * w
+                loss_c = t.loss_w_sisdr * sdr_loss * w
+                if t.loss == "sisdr+nce":                                # M3ANet: + InfoNCE between the EEG and the audio-mask features of this forward
+                    nce = info_nce_loss(*self.model.last_aux, t.nce_tau)
+                    loss_c = loss_c + t.loss_w_nce * nce * w
+                    l_nce = l_nce + nce.detach()
             if adv_on and um.any():                                      # on the negative rows the output must stay the mixture (+ margin); separator NOT detached
                 with torch.no_grad():
-                    base_att, base_int = si_sdr(mix[sl][um], tgt[sl][um]), si_sdr(mix[sl][um], oth[sl][um])
+                    mix_u = mix[sl][um]
+                    base_att, base_int = si_sdr(cmp(mix_u, mix_u), cmp(tgt[sl][um], mix_u)), si_sdr(cmp(mix_u, mix_u), cmp(oth[sl][um], mix_u))
                 d_att = sd_a[um] - base_att
-                d_int = si_sdr(est[um], oth[sl][um]) - base_int
+                d_int = si_sdr(est_s[um], cmp(oth[sl][um], mix_u)) - base_int
                 adv_row = F.relu(d_att.abs() - t.adv_margin_db) + F.relu(d_int.abs() - t.adv_margin_db)    # two-sided, per negative row
                 l_adv_c = adv_row.sum() / n_negr
                 loss_c = loss_c + adv_w * l_adv_c * w
@@ -341,7 +335,7 @@ class TSETrainer(TSEDiagnostics):
         pair_logit = torch.cat([plog_l[c] for c in sorted(plog_l)]) if pair_mode else None
         adv_kind = {NEG_KINDS[ki]: kind_sum[ki] / kind_cnt[ki] for ki in torch.unique(kind_rows[unp]).tolist()} \
             if (adv_on and kind_rows is not None and unp.any()) else {}
-        return SimpleNamespace(loss=loss, l_mag=l_mag, l_ri=l_ri, l_pair=l_pair, l_adv=l_adv, sd_att=sd_att, sd_int=sd_int,
+        return SimpleNamespace(loss=loss, l_nce=l_nce, l_pair=l_pair, l_adv=l_adv, sd_att=sd_att, sd_int=sd_int,
                                sdr=sd_att[paired].mean(), sdr_int=sd_int[paired].mean(), unp=unp, unp_cmp=unp_cmp, att_rows=att_rows,
                                kind_rows=kind_rows, pair_logit=pair_logit, adv_kind=adv_kind, adv_w=adv_w, w=w)
 
@@ -364,17 +358,19 @@ class TSETrainer(TSEDiagnostics):
         """
         t, dev, w = self.cfg.train, self.device, st.w
         sd, si = st.sdr.detach().float(), st.sdr_int.float()
-        lt, lm, lr_ = st.loss.detach().float(), st.l_mag.detach().float(), st.l_ri.detach().float()
+        lt, ln = st.loss.detach().float(), st.l_nce.detach().float()
         if self.ddp:                                                     # mean over the ranks that had a valid batch
-            v = torch.stack([sd * w, si * w, lt, lm * w, lr_ * w, torch.tensor(w, device=dev)])      # lt is already weighted by w
+            v = torch.stack([sd * w, si * w, lt, torch.tensor(w, device=dev), ln * w])      # lt is already weighted by w
             dist.all_reduce(v)
-            n_ok = v[5].clamp_min(1.0)
-            sd, si, lt, lm, lr_ = v[0] / n_ok, v[1] / n_ok, v[2] / n_ok, v[3] / n_ok, v[4] / n_ok
+            n_ok = v[3].clamp_min(1.0)
+            sd, si, lt, ln = v[0] / n_ok, v[1] / n_ok, v[2] / n_ok, v[4] / n_ok
         if not self.main:
             return None
         with torch.no_grad():                                            # every scalar goes through ONE stacked tensor -> one host sync
-            q = {"sisdr": sd, "sisdr_att": sd, "sisdr_int": si, "loss": lt, "loss_mag_mse": lm, "loss_ri_mse": lr_, "mse": lm + lr_}
+            q = {"sisdr": sd, "sisdr_att": sd, "sisdr_int": si, "loss": lt}
             cnt = lambda mk: mk.sum().clamp_min(1)
+            if t.loss == "sisdr+nce":                                    # the two terms of the M3ANet loss: -SI-SDR (dB) and the InfoNCE (both unweighted; loss = loss_sisdr + loss_w_nce * loss_nce)
+                q["loss_sisdr"], q["loss_nce"] = -sd, ln
             if self.pair_mode:                                           # this rank only
                 q["pair_ce"] = st.l_pair.detach()
                 if t.loss == "sisdr+pair_adv":
@@ -396,6 +392,8 @@ class TSETrainer(TSEDiagnostics):
                         q[f"pair_p_neg_{kn}"], q[f"pair_called_paired_neg_{kn}"], q[f"_n_neg_{kn}"] = (pp_ * mk).sum() / cnt(mk), ((pl_ >= 0) & mk).sum() / cnt(mk), mk.sum()
             q["unpaired_sisdr_att"], q["unpaired_sisdr_int"] = (st.sd_att * st.unp_cmp).sum() / cnt(st.unp_cmp), (st.sd_int * st.unp_cmp).sum() / cnt(st.unp_cmp)
             q["_n_unp_cmp"] = st.unp_cmp.sum()
+            ok_ = st.att_rows & ~st.unp & (st.sd_att > st.sd_int)       # real-EEG windows where the attended talker was extracted (sisdr_att > sisdr_int)
+            q["sisdr_att_correct"], q["_n_correct"] = (st.sd_att * ok_).sum() / cnt(ok_), ok_.sum()
             vals = dict(zip(q, torch.stack([v.float().reshape(()) for v in q.values()]).tolist()))
         lg = {k: v for k, v in vals.items() if not k.startswith("_")}
         lg["lr"] = self.sched.get_last_lr()[0]
@@ -406,10 +404,12 @@ class TSETrainer(TSEDiagnostics):
             if vals.get(f"_n_neg_{kn}", 1) == 0:
                 lg.pop(f"pair_p_neg_{kn}")
                 lg.pop(f"pair_called_paired_neg_{kn}")
+        if vals["_n_correct"] == 0:
+            lg.pop("sisdr_att_correct")
         if vals["_n_unp_cmp"] == 0:
             lg.pop("unpaired_sisdr_att")
             lg.pop("unpaired_sisdr_int")
-        self.log_wandb("train", lg)
+        self.log_wandb("train", {k: v for k, v in lg.items() if k not in ("sisdr", "loss_sisdr")})     # sisdr = sisdr_att, loss_sisdr = -sisdr_att
         return lg
 
     def train_one_epoch(self, epoch):
@@ -444,7 +444,7 @@ class TSETrainer(TSEDiagnostics):
                 run[k] = run.get(k, 0.0) + (lg[k] - run.get(k, 0.0)) / n
             pair = f", p_acc {lg['pair_acc']:.2f} p_real {lg['pair_p_real']:.2f} p_unp {lg['pair_p_unpaired']:.2f}" if "pair_acc" in lg else ""
             if it % self.bar_every == 0:
-                bar.set_postfix_str(f"att {lg['sisdr']:.2f} int {lg['sisdr_int']:.2f} dB, mag {lg['loss_mag_mse']:.3f} ri {lg['loss_ri_mse']:.3f}{pair}, lr {lg['lr']:.1e}, step {self.step}")
+                bar.set_postfix_str(f"att {lg['sisdr']:.2f} int {lg['sisdr_int']:.2f} dB{pair}, lr {lg['lr']:.1e}, step {self.step}")
             if self.step % self.log_every == 0:
                 tqdm.write(f"ep {epoch} step {self.step} si_sdr {lg['sisdr']:.2f} dB lr {lg['lr']:.2e}" + (f" | train pair: acc {lg['pair_acc']:.3f}" if "pair_acc" in lg else ""))
         bar.close()
@@ -453,7 +453,7 @@ class TSETrainer(TSEDiagnostics):
     # ============================================================ evaluate
     @torch.no_grad()
     def _evaluate_set(self, es, epoch, windows=False):
-        """Evaluate one set: SI-SDR of the output for the right EEG, its improvement over the mixture, the compressed-STFT MSE, the decision accuracy, and the pair-head stats.
+        """Evaluate one set: SI-SDR of the output for the right EEG, its improvement over the mixture, the decision accuracy, and the pair-head stats.
         Every EEG condition of a batch (real, unpaired donor, and with windows=True zeros and noise) goes through ONE forward of the stacked rows.
         ARGS
            es      : evaluation set, EvalSet
@@ -464,7 +464,7 @@ class TSETrainer(TSEDiagnostics):
         """
         dev, loader = self.device, es.loader
         max_batches = self.cfg.train.eval_max_batches
-        acc = torch.zeros(12, dtype=torch.float64, device=dev)           # sisdr, sisdri, sisdr_int, mse_mag, mse_ri, n, acc, p_real, p_unp, pair_ok, unp_att, unp_int
+        acc = torch.zeros(11, dtype=torch.float64, device=dev)           # sisdr, sisdri, sisdr_int, n, acc, p_real, p_unp, pair_ok, unp_att, unp_int, sisdr_att summed over the windows with sisdr_att > sisdr_int
         W, lg_real, lg_unp = {}, [], []                                  # per-window arrays kept on the device until the end
         gen = torch.Generator(device=dev).manual_seed(self.eval_seed)
         pair_on = bool(getattr(self.model, "pair_gate", False))
@@ -488,14 +488,13 @@ class TSETrainer(TSEDiagnostics):
                 if windows:                                              # EEG controls for the controls figure
                     conds += [("zeros", torch.zeros_like(eeg), sub), ("noise", self.noise_std * torch.randn(eeg.shape, device=dev, generator=gen), sub)]
                 nc = len(conds)
-                est_all, S, pl_all = self.forward_step(mix.repeat(nc, 1) if nc > 1 else mix, torch.cat([c[1] for c in conds]) if nc > 1 else eeg,
+                est_all, _, pl_all = self.forward_step(mix.repeat(nc, 1) if nc > 1 else mix, torch.cat([c[1] for c in conds]) if nc > 1 else eeg,
                                                        torch.cat([c[2] for c in conds]) if nc > 1 else sub, pair=pair_on, mix_rep=nc)
-                S = None if S is None else S[:B]                         # the MSE terms are those of the real-EEG rows
                 est = dict(zip((c[0] for c in conds), est_all.chunk(nc)))
                 pl = dict(zip((c[0] for c in conds), pl_all.chunk(nc))) if pair_on else {}
                 s, s_int, s_mix = si_sdr(est["real"], tgt), si_sdr(est["real"], itf), si_sdr(mix, tgt)
-                l_mag, l_ri = self._stft_mse(S, tgt, mix)       # batch means: weight by the number of windows
-                row = [s.sum(), (s - s_mix).sum(), s_int.sum(), l_mag * B, l_ri * B, torch.tensor(float(B), device=dev), (s > s_int).sum()]
+                row = [s.sum(), (s - s_mix).sum(), s_int.sum(), torch.tensor(float(B), device=dev), (s > s_int).sum()]
+                acc[10] += (s * (s > s_int)).sum().double()
                 sh = None
                 if "unpaired" in est:
                     sh = (si_sdr(est["unpaired"], tgt), si_sdr(est["unpaired"], itf))
@@ -509,16 +508,18 @@ class TSETrainer(TSEDiagnostics):
                         a_, i_ = (s, s_int) if name == "real" else sh if name == "unpaired" else (si_sdr(est[name], tgt), si_sdr(est[name], itf))
                         W.setdefault(name, []).append(torch.stack([a_, i_, s_mix], 1))
                 if self.main and i % 10 == 0:
-                    bar.set_postfix_str(f"si-sdr {float(acc[0] / acc[5].clamp_min(1)):.2f} dB")
+                    bar.set_postfix_str(f"si-sdr {float(acc[0] / acc[3].clamp_min(1)):.2f} dB")
         bar.close()
         if self.ddp:
             dist.all_reduce(acc)
-        c = max(float(acc[5]), 1.0)
+        c = max(float(acc[3]), 1.0)
         a = acc.tolist()
         out = {"loss": -self.cfg.train.loss_w_sisdr * a[0] / c, "sisdr": a[0] / c, "sisdr_att": a[0] / c, "sisdri": a[1] / c, "sisdr_int": a[2] / c,
-               "mse_mag": a[3] / c, "mse_ri": a[4] / c, "mse": (a[3] + a[4]) / c, "decision_acc": a[6] / c, "n": int(a[5])}
+               "decision_acc": a[4] / c, "n": int(a[3])}
+        if a[4] > 0:                                                     # mean SI-SDR of the windows where the attended talker was extracted (undefined when there are none)
+            out["sisdr_att_correct"] = a[10] / a[4]
         if pair_on:
-            out |= {"pair_acc": a[9] / (2 * c), "pair_p_real": a[7] / c, "pair_p_unpaired": a[8] / c, "unpaired_sisdr_att": a[10] / c, "unpaired_sisdr_int": a[11] / c}
+            out |= {"pair_acc": a[7] / (2 * c), "pair_p_real": a[5] / c, "pair_p_unpaired": a[6] / c, "unpaired_sisdr_att": a[8] / c, "unpaired_sisdr_int": a[9] / c}
         if (pair_on or windows) and (lg_real or W or self.ddp):          # ONE gather per call; every rank takes part (a rank without batches sends None)
             local = (None if not lg_real else (torch.cat(lg_real).cpu().numpy(), torch.cat(lg_unp).cpu().numpy()),
                      {m: torch.cat(v).cpu().numpy() for m, v in W.items()} if W else None)
@@ -560,17 +561,15 @@ class TSETrainer(TSEDiagnostics):
                 dens[es.name] = pl
             res[es.name] = r
             self.log(f"[epoch {epoch + 1}/{t.epochs}] {split} {es.name} done: si-sdr att {r['sisdr']:.2f} dB, int {r['sisdr_int']:.2f} dB, si-sdri {r['sisdri']:.2f} dB, "
-                     f"mse {r['mse']:.4f}, decision acc {100 * r['decision_acc']:.1f}% ({r['n']} windows)"
+                     f"decision acc {100 * r['decision_acc']:.1f}% ({r['n']} windows)"
                      + (f" | pair: acc {100 * r['pair_acc']:.1f}%, p_real {r['pair_p_real']:.3f}, p_unpaired {r['pair_p_unpaired']:.3f}" if "pair_acc" in r else ""))
-        keys = ("sisdr", "sisdr_att", "sisdr_int", "sisdri", "mse", "mse_mag", "mse_ri", "decision_acc") + (("loss",) if self.wandb_scalars else ())     # loss: -SI-SDR (train.loss: sisdr)
+        keys = ("sisdr_att", "sisdr_int", "sisdri", "decision_acc")     # per dataset; sisdr = sisdr_att is not logged
         pair_keys = ("pair_acc", "pair_p_real", "pair_p_unpaired", "unpaired_sisdr_att", "unpaired_sisdr_int")
         metrics = {}
         for n, r in res.items():
             metrics |= {f"{n}/{k}": r[k] for k in keys}
+            metrics |= {f"{n}/{k}": r[k] for k in ("sisdr_att_correct",) if k in r}
             metrics |= {f"{n}/{k}": r[k] for k in pair_keys if k in r}
-        metrics |= {f"{k}_mean": float(np.mean([r[k] for r in res.values()])) for k in ("sisdr", "mse", "decision_acc")}
-        if all("pair_acc" in r for r in res.values()):                   # the pair head, averaged over the datasets
-            metrics |= {f"{k}_mean": float(np.mean([r[k] for r in res.values()])) for k in ("pair_acc", "pair_p_real", "pair_p_unpaired")}
         self.log_wandb(split, metrics, epoch)
         self.split_figures(split, epoch, ctrl, dens)
         return res
@@ -626,6 +625,7 @@ class TSETrainer(TSEDiagnostics):
                 self.save_checkpoint(self.best_path)
             rec |= dict(score=score, best_val=self.best_val, sec=time.time() - t0)
             if self.main:
+                self.log_fusion_window(ep, rec)
                 self.logf.write(json.dumps(rec) + "\n")
                 self.logf.flush()
                 tqdm.write(f"[epoch {ep + 1}/{t.epochs}] val si-sdr {score:.2f} dB (best {self.best_val:.2f}) | {rec['sec'] / 60:.1f} min | saved last.pt"
@@ -674,12 +674,13 @@ class TSETrainer(TSEDiagnostics):
             return
         try:
             import wandb
-            self.wandb_id = self.wandb_id or wandb.util.generate_id()
+            self.wandb_id = self.wandb_id or uuid.uuid4().hex[:8]       # wandb.util.generate_id no longer exists in wandb >= 0.30
             trials = {f"{sp}/{n}": v["info"] for (sp, n), v in self.map_sets.items()}
             self.wandb = wandb.init(project=w.project, entity=w.entity, name=w.name, tags=w.tags, id=self.wandb_id, resume="allow",
                                     config=self.cfg.to_dict() | {"attn_map_trials": trials}, dir=self.cfg.train.out_dir)
             wandb.define_metric("train/*", step_metric="step")           # train curves: x = optimizer step
             wandb.define_metric("epoch")
+            wandb.define_metric("film/*", step_metric="epoch")           # temporal_film window weights: x = epoch
             for sp in ("val", "test", "train_eval"):                     # eval curves: x = epoch
                 wandb.define_metric(f"{sp}/*", step_metric="epoch")
         except Exception as e:
@@ -694,9 +695,43 @@ class TSETrainer(TSEDiagnostics):
            epoch   : 0-based epoch index; None for per-step train logs, int or None
         """
         if self.wandb_scalars:                                            # only the listed names (the last path part, without the dataset)
-            metrics = {k: v for k, v in metrics.items() if k.split("/")[-1].removesuffix("_mean") in self.wandb_scalars}
+            metrics = {k: v for k, v in metrics.items() if k.split("/")[-1] in self.wandb_scalars}
         if self.wandb is not None and metrics:
             self.wandb.log({f"{prefix}/{k}": v for k, v in metrics.items()} | ({"step": self.step} if epoch is None else {"epoch": epoch}))
+
+    def log_fusion_window(self, ep, rec):
+        """temporal_film fusion: log the learned EEG window, the depthwise conv weight (C, K): row = feature channel, column = kernel index 1..K (index k+1 = lag 20 k ms). After each epoch: the image (C, K) in
+        <out_dir>/fusion_window/epoch_NNN.png (+ the raw weights epoch_NNN.npy) and in wandb as film/window; rec['film_window'] (-> log.jsonl) = per-tap mean / mean |w| / std over the channels.
+        ARGS
+           ep  : 0-based epoch index, int
+           rec : the epoch's log record (filled in place), dict
+        """
+        fuse = getattr(self.model, "fuse", None)
+        if not (self.main and hasattr(fuse, "win")):
+            return
+        w = fuse.win.weight.detach().float().cpu()[:, 0, :]                          # (C, K)
+        rec["film_window"] = dict(mean=w.mean(0).tolist(), abs_mean=w.abs().mean(0).tolist(), std=w.std(0).tolist())
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+            d = os.path.join(self.cfg.train.out_dir, "fusion_window")
+            os.makedirs(d, exist_ok=True)
+            np.save(os.path.join(d, f"epoch_{ep + 1:03d}.npy"), w.numpy())
+            C, K = w.shape
+            v = float(w.abs().max()) or 1.0
+            fig, ax = plt.subplots(figsize=(6.5, 5.5))
+            im = ax.imshow(w.numpy(), aspect="auto", cmap="RdBu_r", vmin=-v, vmax=v, interpolation="nearest")   # (C, K): symmetric colour scale, 0 = white
+            ax.set_xticks(range(K))
+            ax.set_xticklabels([str(k + 1) for k in range(K)], fontsize=8)
+            ax.set(xlabel="kernel index", ylabel="channel", title=f"EEG window weights (C={C}, K={K}), epoch {ep + 1}")
+            fig.colorbar(im, ax=ax)
+            fig.tight_layout()
+            fig.savefig(os.path.join(d, f"epoch_{ep + 1:03d}.png"), dpi=110)
+            self.log_figure("film", "window", fig, ep)
+            plt.close(fig)
+        except Exception as e:                                                      # a plotting failure never stops training
+            print(f"!!! fusion window plot failed: {e!r}", flush=True)
 
     def log_image(self, prefix, key, path, epoch):
         """Log a saved image as <prefix>/<key> on the epoch axis.

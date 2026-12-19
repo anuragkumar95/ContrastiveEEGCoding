@@ -20,7 +20,9 @@ data:
   overrides: {}                      # any other key of the encoder checkpoint's data config, e.g. {snr_db: [0, 0]}
 
 model:
+  audio_decoder_type: polar  # decoder head: polar = AudioDecoderPolar (softplus magnitude x the mixture phase rotated by a predicted unit vector) | reim = AudioDecoder (compressed Re / Im directly)
   C: 256                             # audio / fusion embedding width
+  DPRNN_setup: mixed                 # separator: mixed (one DPRNN path on the concatenated mag + phase streams) | separate (a DPRNN path per stream: mag, phase)
   N: 128                             # DPRNN width (one DPRNN path; the streams are concatenated on the channel axis and projected S*C -> N)
   H: 128                             # LSTM hidden size
   K: 16                              # DPRNN chunk length (frames), hop K / 2

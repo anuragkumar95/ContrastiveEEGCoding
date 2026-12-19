@@ -5,15 +5,15 @@ Trainer for the EEG <-> audio contrastive stage (single process or DistributedDa
     trainer.train()           # per epoch: train_one_epoch -> validation -> test -> checkpoints
 
 forward_step() is the only place a batch goes through the model (training and evaluation).
-Checkpoints in <train.out_dir>: best.pt (lowest validation infonce_loss) and last.pt (resume point).
+Checkpoints in <train.out_dir>: best.pt (highest validation aad_acc), best_loss.pt (lowest validation infonce_loss), epoch_NNN.pt (every epoch, saved after its validation) and last.pt (resume point).
 
 Metrics (identical keys for train / val / test):
-  infonce_loss      weighted mean of the time_shift, attn_swap and sub_inv losses (the model-selection metric)
+  infonce_loss      weighted mean of the time_shift, attn_swap and sub_inv losses
   infonce_loss_time_shift/attn_swap/sub_inv   loss of each pair type (time shift, attention swap / other stimuli, subject triplet hinge)
   acc_time_shift / acc_attn_swap   the positive beats every negative of the group
   acc_sub_inv            share of triplets with cos(anchor, +ve) > cos(anchor, -ve), chance 0.5
   acc_swap          KUL swap pairs; val / test: whole held-out recordings, train: attn_swap batch anchors
-  aad_acc           cos(eeg, attended) > cos(eeg, interferer), report only (never in the loss)
+  aad_acc           cos(eeg, attended) > cos(eeg, interferer); never in the loss, but the model-selection metric (best.pt = highest val aad_acc)
   acc_c3, infonce_loss_c3   only when model.w_c3 > 0 (AAD loss)
   acc_dir, loss_dir         only when model.add_direction_classification
   lr                train only
@@ -25,6 +25,7 @@ import json
 import os
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any
 
@@ -75,7 +76,7 @@ class Trainer(Diagnostics):
         """
         self.cfg = cfg
         # ---- fixed defaults (not in the config)
-        self.ckpt_metric = "infonce_loss"                                # validation metric that selects best.pt
+        self.ckpt_metric = "aad_acc"                                     # validation metric that selects best.pt (higher is better)
         self.mean_keys = ("infonce_loss", "aad_acc", "infonce_loss_c3", "acc_c3")   # averaged over datasets in a joint map
         self.task_order = ("sub_inv", "c3", "attn_swap", "time_shift")                       # backward order; time_shift last: its graph touches every parameter (DDP)
         self.running_keys = ("infonce_loss", "aad_acc", "infonce_loss_c3", "acc_c3", "acc_dir")   # shown in the progress bar
@@ -83,8 +84,11 @@ class Trainer(Diagnostics):
         self.probe_n = 2                                                 # fixed signals in the embedding plot
         self.seeds = dict(pair=1, subject=2, cluster=3)                  # fixed diagnostic sets: same windows every epoch
         self.best_path = os.path.join(cfg.train.out_dir, "best.pt")
+        self.loss_metric = "infonce_loss"                                # validation metric that selects best_loss.pt (lower is better; mean over datasets in a joint map)
+        self.best_loss_path = os.path.join(cfg.train.out_dir, "best_loss.pt")
         self.last_path = os.path.join(cfg.train.out_dir, "last.pt")
-        self.epoch, self.step, self.best_val = 0, 0, float("inf")        # epoch = next epoch to run
+        self.epoch, self.step, self.best_val = 0, 0, float("-inf")       # epoch = next epoch to run; best_val = best ckpt_metric so far
+        self.best_loss = float("inf")                                    # best (lowest) loss_metric so far
         self.wandb_id, self._shift_hist = None, {}
 
         self._setup_distributed()
@@ -187,8 +191,8 @@ class Trainer(Diagnostics):
         """Pick the fixed windows of every enabled validation plot (rank 0 only)."""
         t = self.cfg.train
         for es in self.vsets:
-            es.probe = self._select_probe_items(es.ds) if t.eeg_embed_plot else None
-            es.pair_set = self._build_pair_set(t.pair_map_anchors, es.ds) if t.cos_sim_map else None
+            es.probe = (self._select_probe_items(es.ds) or None) if t.eeg_embed_plot else None
+            es.pair_set = (self._build_pair_set(t.pair_map_anchors, es.ds) or None) if t.cos_sim_map else None
             use_subj = t.subject_map and (not t.subject_map_datasets or es.name in t.subject_map_datasets)
             es.subj_set = self._build_subject_set(t.subject_map_n, t.subject_map_windows, es.ds) if use_subj else None
             es.cluster_set = self._build_cluster_set(t.cluster_points, es.ds) if t.cluster_plot else None
@@ -372,9 +376,10 @@ class Trainer(Diagnostics):
         if len(per) == 1:
             return next(iter(per.values()))
         out = {f"{n}/{k}": v for n, m in per.items() for k, v in m.items()}
-        for k in self.mean_keys:                                         # c3 keys exist only when model.w_c3 > 0
-            if all(k in m for m in per.values()):
-                out[k] = float(np.mean([m[k] for m in per.values()]))
+        for k in self.mean_keys:                                         # a key is absent from sets that have no such windows (e.g. no interferer -> no aad_acc)
+            vals = [m[k] for m in per.values() if k in m]
+            if vals:
+                out[k] = float(np.mean(vals))
         self.log_wandb(sets[0].kind, {k: v for k, v in out.items() if k in self.mean_keys}, epoch + 1)
         return out
 
@@ -383,7 +388,7 @@ class Trainer(Diagnostics):
         ARGS
            epoch : 0-based epoch index, int
         Returns
-           Validation metrics, dict; ['infonce_loss'] is the checkpoint-selection value
+           Validation metrics, dict; ['aad_acc'] is the checkpoint-selection value
         """
         out = self._evaluate(self.vsets, epoch)
         if self.main:
@@ -407,9 +412,13 @@ class Trainer(Diagnostics):
             val = self.validation(epoch)
             test = self.test(epoch)
             self.epoch = epoch + 1
-            if val[self.ckpt_metric] < self.best_val:
+            if val[self.ckpt_metric] > self.best_val:
                 self.best_val = val[self.ckpt_metric]
                 self.save_checkpoint(self.best_path)
+            if val[self.loss_metric] < self.best_loss:
+                self.best_loss = val[self.loss_metric]
+                self.save_checkpoint(self.best_loss_path)
+            self.save_checkpoint(os.path.join(self.cfg.train.out_dir, f"epoch_{self.epoch:03d}.pt"))
             self.save_checkpoint(self.last_path)
             self._log_epoch(epoch, train, val, test, time.time() - t0)
         if self.wandb is not None:
@@ -430,8 +439,8 @@ class Trainer(Diagnostics):
             return
         fmt = lambda m: " ".join(f"{k} {v:.4f}" for k, v in m.items())
         tqdm.write(f"epoch {epoch + 1}/{self.cfg.train.epochs} | val {fmt(val)}" + (f" | test {fmt(test)}" if test else "")
-                   + f" | best {self.ckpt_metric} {self.best_val:.4f} | {sec / 60:.1f} min", file=sys.stdout)
-        self.logf.write(json.dumps(dict(epoch=epoch, step=self.step, train=train, val=val, test=test, best_val=self.best_val, sec=sec)) + "\n")
+                   + f" | best {self.ckpt_metric} {self.best_val:.4f} | best {self.loss_metric} {self.best_loss:.4f} | {sec / 60:.1f} min", file=sys.stdout)
+        self.logf.write(json.dumps(dict(epoch=epoch, step=self.step, train=train, val=val, test=test, best_val=self.best_val, best_loss=self.best_loss, sec=sec)) + "\n")
         self.logf.flush()
 
     # ============================================================ checkpoints
@@ -445,7 +454,7 @@ class Trainer(Diagnostics):
         skip = W2V_PREFIX if self.cfg.model.freeze_audio else "\0"
         ck = dict(model={k: v for k, v in self.model.state_dict().items() if not k.startswith(skip)},
                   opt=self.opt.state_dict(), sched=self.sched.state_dict(), scaler=self.scaler.state_dict(),
-                  epoch=self.epoch, step=self.step, best_val=self.best_val, wandb_id=self.wandb_id, config=self.cfg.to_dict())
+                  epoch=self.epoch, step=self.step, best_val=self.best_val, best_loss=self.best_loss, wandb_id=self.wandb_id, config=self.cfg.to_dict())
         torch.save(ck, path + ".tmp")
         os.replace(path + ".tmp", path)                                  # a crash never leaves a half-written file
 
@@ -462,6 +471,7 @@ class Trainer(Diagnostics):
         self.sched.load_state_dict(ck["sched"])
         self.scaler.load_state_dict(ck["scaler"])
         self.epoch, self.step, self.best_val = ck["epoch"], ck["step"], ck["best_val"]
+        self.best_loss = ck.get("best_loss", float("inf"))                # checkpoints from before best_loss.pt: restart its tracking
         self.wandb_id = ck.get("wandb_id")
         self.log(f"resumed from {path}: next epoch {self.epoch}, step {self.step}, best_val {self.best_val:.4f}")
         return ck
@@ -475,7 +485,7 @@ class Trainer(Diagnostics):
             return
         try:
             import wandb
-            self.wandb_id = self.wandb_id or wandb.util.generate_id()
+            self.wandb_id = self.wandb_id or uuid.uuid4().hex[:8]       # wandb.util.generate_id no longer exists in wandb >= 0.30
             self.wandb = wandb.init(project=w.project, entity=w.entity, name=w.name, tags=w.tags, id=self.wandb_id,
                                     resume="allow", config=self.cfg.to_dict(), dir=self.cfg.train.out_dir)
             wandb.define_metric("train/*", step_metric="step")           # train curves: x = optimizer step
