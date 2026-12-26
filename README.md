@@ -89,14 +89,14 @@ training but the recordings are not.
 
 For a decision window, the model picks the talker whose audio embedding has the higher cosine similarity with
 the EEG embedding. No classifier is trained: this directly measures how selective the embedding is.
-Chance is 50 %. ± is the std across windows of the per-window outcome (100 if correct, 0 if not).
+Chance is 50 %.
 
 | Dataset | Split | 5 s | 10 s | 20 s |
 |---|---|---|---|---|
-| SparrKULee | val | 84.2 ± 36.5 | 89.6 ± 30.5 | 92.9 ± 25.7 |
-|  | test | 85.0 ± 35.7 | 90.1 ± 29.9 | 92.5 ± 26.3 |
-|  KUL | val | 73.5 ± 44.1 | 78.1 ± 41.4 | 82.9 ± 37.7 |
-|  | test | 76.2 ± 42.6 | 83.0 ± 37.6 | 88.1 ± 32.4 |
+| SparrKULee | val | 84.2 | 89.6 | 92.9 |
+|  | test | 85.0 | 90.1 | 92.5 |
+|  KUL | val | 73.5 | 78.1 | 82.9 |
+|  | test | 76.2 | 83.0 | 88.1 |
 
 Across the four KUL cross-trial splits (`4-1` to `4-4`) the encoder reaches an average of **75.6 / 78.8 / 87.1 %**
 on the test trials for 5 / 10 / 20 s windows, compared with 62.3 / 65.1 % at 5 / 10 s for TRUST-TSE
@@ -142,183 +142,97 @@ embeddings cluster by subject; at the final epoch the clusters are mixed. The ri
 identifying the subject from averaged embeddings (chance 6.2 %), which falls steadily over the epochs while the
 AAD accuracy rises. The encoder is learning to drop subject identity while keeping attention information.
 
+### Target speaker extraction: gated vs. ungated
 
+<p align="center"><img src="docs/figures/gated_ungated_table.png" width="800" alt="SI-SDR of the gated and ungated extractor for different EEG inputs"></p>
 
+SI-SDR (dB) of the output against the attended (att) and the interfering (int) speaker on the KUL windows, reported as
+val/test. "Gated" is the extractor with the pair head that closes the mask when the EEG does not belong to the mixture;
+"ungated" has no pair head. With real EEG both reach the same att (3.5 / 4.1-4.3 dB) and the gate raises int by about 4 dB (more leakage of the interferer).
+With zero or noise EEG the gated output is near-silent (about 0 dB for both speakers), while the ungated one still
+extracts a speaker. For unpaired EEG (another subject, or another trial) neither model separates the speakers, but the
+gate lifts both values by about 2-3 dB.
 
-## Stage 2: EEG-guided target-speaker extraction
+## Quick start
 
-The pretrained EEG tower is frozen and plugged into a waveform extractor (`model/trace/tse_model.py`, `train/tse/`).
-The mixture is encoded by a 1-D convolutional encoder, the EEG embedding (frozen tower + a small MLP) is fused with
-the encoder latent, a DPRNN estimates a ReLU mask, and a linear + overlap-add decoder returns the waveform. An optional
-**pair gate** scales the mask by the probability that the EEG belongs to the mixture. Two default designs:
+```bash
+# multi-GPU on the cluster (edit --config inside): rerunning resumes from <train.out_dir>/last.pt
+sbatch train_contrastive.sh
 
-| Design | Config | Loss |
-|---|---|---|
-| TRACE, no gate | `config/Stage2-TSE/tse_config_nogate.yaml` | SI-SDR |
-| TRACE, gated | `config/Stage2-TSE/tse_config_gate.yaml` | SI-SDR + adversarial pair loss (`sisdr+pair_adv`), geometric masking |
+# or directly
+python train/contrastive/train_contrastive.py --config config/Stage1-Contrastive/config_contrastive_joint_v2.yaml [section.key=value ...]
+torchrun --standalone --nproc_per_node=2 train/contrastive/train_contrastive.py --config config/Stage1-Contrastive/config_contrastive_joint_v2.yaml
+```
 
-The fusion block is the only free choice (`model.fusion`: `temporal_film`, `film`, `linear`, `cross_attn`).
-This stage makes three claims.
+Only the settings that change between runs are in the YAML configs (`train/contrastive/config.py` lists every
+option and its default). Command-line overrides use `section.key=value`, e.g. `optim.lr=3e-4`.
 
-1. **A robust pre-stage gives a better cue.** The contrastively pretrained encoder beats the TRUST-TSE pretraining when
-   both feed the same extractor.
-2. **Temporal FiLM is the best way to inject the EEG.** It beats cross-attention, linear and FiLM fusion.
-3. **The gate makes the extractor specific to the EEG.** It matches the ungated model on real EEG, and closes the output
-   when the EEG does not belong to the mixture.
+Each run writes to `train.out_dir`: `best.pt` (highest validation `aad_acc`), `best_loss.pt` (lowest validation `infonce_loss`), `last.pt` (resume point),
+`log.jsonl`, `config.json`, and per-epoch diagnostics (`cos_sim_maps/`, `clusters/`, `subject_maps/`,
+`eeg_embeddings/`, `time_shift/`). Metrics are logged to wandb as `train/*` per step and `val/<dataset>/*`,
+`test/<dataset>/*` per epoch: `infonce_loss`, `infonce_loss_{time_shift,attn_swap,sub_inv}`,
+`acc_{time_shift,attn_swap,sub_inv}`, `acc_swap` and `aad_acc`.
 
-Unless a table says otherwise, numbers use the KUL `4-1mix` split (5 s windows, 1152 windows per split): SI-SDR in dB of the output against the
-attended (att) and the interfering (int) talker, and the decision accuracy, i.e. the share of windows whose output is
-closer to the attended talker. The mixture sits at 0 dB, so att equals the SI-SDR improvement. A ± on an accuracy is the std across windows of the per-window
-outcome (100 if correct, 0 if not).
+## Repository layout
 
-<p align="center"><img src="docs/figures/trace_tse_architecture_v3.png" width="1000" alt="TRACE extractor architecture"></p>
+```
+train_contrastive.sh        launch script (slurm)
+train/contrastive/          trainer.py, train_contrastive.py, config.py, diagnostics.py (plots), cos_map.py, embed_plot.py
+eval/contrastive/           eval_aad.py (legacy dataset path), eval_windows.sh
+model/trace/                contrastive_encoders.py, audio_modules.py (wav2vec2 tower + waveform encoder / decoder), eeg_modules.py (EEG patch encoder, EEG encoder, EEGTower), contrastive_loss.py (losses);
+                            TSE: tse_model.py (TRACE), dprnn.py, fusion.py
+Data/                       pair_dataset.py (the pair groups), trial maps and splits
+config/Stage1-Contrastive/  YAML configs of the contrastive pretraining
+config/Stage2-TSE/          YAML configs of the TSE stage
+docs/figures/               figures used in this README
+```
 
-The mixture `x_mix` (8 kHz) goes through a convolutional wave encoder to the latent `z_enc` (800 frames/s). The EEG (64 Hz)
-goes through the frozen EEG tower (subject id selects the subject layer) and the trainable `EEGProj` MLP to `z_eeg`
-(50 frames/s). The fusion block conditions `z_enc` on `z_eeg` to give `z_fused`, a DPRNN separator turns it into a ReLU
-mask `z_mask`, and the (optionally gated) mask is applied to the skip connection `z_enc`. A wave decoder (linear +
-overlap-add) returns the target `y`. Black blocks are the plain extractor; the red path (gating head and gated masking)
-exists only in the gated design.
+## Coming next
 
-### Temporal FiLM fusion
+Further control experiments for the extractor (more datasets and ablations of the pair head). The current controls
+(paired, unpaired, zero and noise EEG) are reported below and in *Target speaker extraction: gated vs. ungated*.
 
-<p align="center"><img src="docs/figures/temporal_film_fusion.png" width="560" alt="Temporal FiLM fusion"></p>
+## Target speaker extraction results
 
-The mixture latent stays at the fast rate (800 Hz); only the conditioning is computed at the EEG rate (50 Hz) and then
-used to modulate the fast latent with a FiLM shift and scale:
+The pretrained EEG encoder is used in an extractor (`train/tse`, `model/trace/tse_model.py`). The results below were obtained with the
+earlier STFT-domain version of the extractor (since removed); the current code is the waveform TRACE: the NeuroSpex waveform
+encoder / decoder, NeuroHeed's DPRNN with a ReLU mask on the encoder latent, the frozen EEG tower + a residual MLP, and a
+choice of EEG fusion (`model.fusion`: `temporal_film`, `film`, `linear`, `cross_attn`). Its two default designs are
+`config/Stage2-TSE/tse_config_nogate.yaml` (SI-SDR loss only) and `config/Stage2-TSE/tse_config_gate.yaml` (pair gate, `sisdr+pair_adv`,
+`mask_setup` `geometric` or `linear`). Two variants
+are compared on the KUL mixtures with the real, paired EEG (5 s windows, 1152 windows per split):
 
-1. **Rate compressor.** `z_aud` (800 Hz) is strided down to 50 Hz and layer-normalised.
-2. **EEG window.** `z_eeg` (50 Hz) is projected and passed through a depthwise 1-D convolution with 16 taps (0 to 300 ms). Audio frame *i* sees EEG frames *i* to *i + 15*, since the EEG lags the speech, so the frames after the audio frame are the informative ones. Each channel learns its own lag filter (`window_profile()` shows the learned profile).
-3. **Bi-GRU.** The compressed audio and the windowed EEG are concatenated, passed through Linear + GELU, and integrated over the whole clip by a bidirectional GRU, which pools the evidence on who is attended.
-4. **FiLM parameters.** A linear head gives `gamma` and `beta` at 50 Hz. Its last layer is zero-initialised, so training starts from the plain separator (`z_fused = z_aud`) and the EEG is learned in.
-5. **Expander and modulation.** `gamma` and `beta` are interpolated back to 800 Hz, and `z_fused = z_aud * (1 + gamma) + beta`.
+- **Ungated**: trained with the SI-SDR loss only (`tse_STFT_final`).
+- **Gated**: additionally trained with a pair head that closes the mask when the EEG does not belong to the
+  mixture (`tse_STFT_final_linear_pair-adv6-2`).
 
-The other fusion blocks (`linear`, `film`, `cross_attn`) work at the same rates and have the same interface, so
-`model.fusion` is the only switch. They are compared in the ablation below.
+| Model | Split | SI-SDR att (dB) | SI-SDR int (dB) | att − int (dB) | Decision acc. |
+|---|---|---|---|---|---|
+| Ungated | val | 3.48 | −13.24 | 16.72 | 73.2 % |
+| Ungated | test | 4.11 | −13.87 | 17.98 | 74.8 % |
+| Gated | val | 3.47 | −9.06 | 12.52 | 73.5 % |
+| Gated | test | 4.25 | −9.89 | 14.13 | 76.0 % |
 
-### Gating mechanism
+SI-SDR improvement over the mixture equals the att value (the mixture is at 0.0 dB). Decision accuracy is the share of
+windows whose output is closer to the attended than to the interfering speaker. The two variants extract the attended
+speaker equally well from real EEG; the gate's benefit shows on the control inputs (zero, noise, unpaired EEG), see the
+table above.
 
-<p align="center"><img src="docs/figures/gating_head.png" width="560" alt="Gating head"></p>
+### Scatter plots with and without the gate
 
-The gate is a scalar `g` in [0, 1] per window that decides whether the EEG belongs to the mixture. The gating head is a
-small classifier on the **global EEG-audio coupling** in the frozen contrastive embedding space:
+Each point is one window: x = SI-SDR against the attended speaker, y = SI-SDR against the interferer (blue: attended
+speaker extracted, orange: interferer extracted). The histogram above each panel is the density of the x values.
+Columns are the EEG inputs: real, zeros, noise, unpaired (another subject) and other-trial EEG.
 
+**Ungated** (`tse_STFT_final`), validation:
 
-### 2. Fusion block ablation
+<p align="center"><img src="docs/figures/tse_ungated_scatter_val_controls.png" width="900" alt="Ungated, validation"></p>
 
-**Test**
-| Fusion | AAD acc. (%) | Avg SI-SDR | SI-SDR att (correct) | SI-SDR int (wrong) |
-|---|---|---|---|---|
-| Linear | **83.1** | 7.50 | 12.38 | 11.03 |
-| FiLM | 80.9 | 7.18 | 14.22 | 13.67 |
-| Cross-attention | 80.6 | 7.25 | 13.38 | 12.13 |
-| Temporal FiLM | 82.2 | **8.24** | **14.29** | 13.25 |
+**Gated** (`tse_STFT_final_linear_pair-adv6-2`), validation:
 
-**Validation**
-| Fusion | AAD acc. (%) | Avg SI-SDR | SI-SDR att (correct) | SI-SDR int (wrong) |
-|---|---|---|---|---|
-| Linear | **78.7** | 5.89 | 12.32 | 11.27 |
-| FiLM | 77.7 | 6.01 | 14.25 | 13.33 |
-| Cross-attention | 72.6 | 4.32 | 13.33 | 12.40 |
-| Temporal FiLM | 77.1 | **6.13** | **14.24** | 13.59 |
+<p align="center"><img src="docs/figures/tse_gated_scatter_val_controls.png" width="1100" alt="Gated, validation"></p>
 
-### TRACE and TRUST-TSE across the four KUL splits
-
-TRACE (ours) against the TRUST-TSE baseline. 
-
-*Test mixture SNR* is the SI-SDR of the mixture against the attended talker, as mean ± std over windows (all windows of the
-four splits in the average rows). SI-SDR in dB. A window is *correct* when its output is closer to the attended talker
-than to the interferer, and *wrong* otherwise. AAD accuracy is the share of correct windows. *Avg SI-SDR* is the mean
-against the attended talker over all windows. *att (correct)* is against the attended talker on correct windows, and
-*int (wrong)* against the interfering talker on wrong windows, both as mean ± std over windows; in the average rows,
-their ± is the sample std of the per-split values.
-
-<table>
-  <thead>
-    <tr><th>Models</th><th>Split</th><th>Train SNR (dB)</th><th>Test mixture SNR (dB)</th><th>AAD acc. (%)</th><th>Avg SI-SDR</th><th>SI-SDR att (correct)</th><th>SI-SDR int (wrong)</th></tr>
-  </thead>
-  <tbody>
-    <tr><td rowspan="5">TRUST-TSE<br>(varying SNR)</td><td>4-1</td><td>-5 to 5</td><td>0.00 ± 4.85</td><td>59.64</td><td>-0.92</td><td>14.14 ± 4.32</td><td>13.82 ± 4.47</td></tr>
-    <tr><td>4-2</td><td>-5 to 5</td><td>0.01 ± 5.18</td><td>63.19</td><td>1.50</td><td>14.89 ± 5.08</td><td>13.53 ± 6.33</td></tr>
-    <tr><td>4-3</td><td>-5 to 5</td><td>0.00 ± 4.00</td><td>61.11</td><td>-0.10</td><td>13.17 ± 4.59</td><td>12.16 ± 5.28</td></tr>
-    <tr><td>4-4</td><td>-5 to 5</td><td>0.00 ± 3.81</td><td>63.80</td><td>-0.10</td><td>14.36 ± 3.58</td><td>13.63 ± 4.25</td></tr>
-    <tr><td><b>Average</b></td><td><b>-5 to 5</b></td><td><b>0.00 ± 4.50</b></td><td><b>61.94</b></td><td><b>0.09</b></td><td><b>14.14 ± 0.72</b></td><td><b>13.29 ± 0.76</b></td></tr>
-  </tbody>
-  <tbody>
-    <tr><td colspan="8"><hr></td></tr>
-  </tbody>
-  <tbody>
-    <tr><td rowspan="5">TRUST-TSE<br>(0 dB)</td><td>4-1</td><td>-5 to 5</td><td>0.00 ± 0.10</td><td>60.07</td><td>-0.67</td><td>14.34 ± 3.76</td><td>14.00 ± 3.94</td></tr>
-    <tr><td>4-2</td><td>-5 to 5</td><td>0.01 ± 0.15</td><td>63.98</td><td>1.83</td><td>15.21 ± 3.92</td><td>13.97 ± 5.00</td></tr>
-    <tr><td>4-3</td><td>-5 to 5</td><td>0.00 ± 0.15</td><td>62.15</td><td>0.23</td><td>12.78 ± 4.54</td><td>11.80 ± 5.12</td></tr>
-    <tr><td>4-4</td><td>-5 to 5</td><td>0.00 ± 0.15</td><td>64.24</td><td>-0.10</td><td>14.10 ± 3.23</td><td>13.46 ± 3.78</td></tr>
-    <tr><td><b>Average</b></td><td><b>-5 to 5</b></td><td><b>0.00 ± 0.14</b></td><td><b>62.61</b></td><td><b>0.32</b></td><td><b>14.10 ± 1.01</b></td><td><b>13.31 ± 1.04</b></td></tr>
-  </tbody>
-  <tbody>
-    <tr><td colspan="8"><hr></td></tr>
-  </tbody>
-  <tbody>
-    <tr><td rowspan="6">TRACE<br>(0 dB)</td><td>4-1</td><td>0</td><td>0.00 ± 0.10</td><td>82.20</td><td>8.24</td><td>14.29 ± 2.88</td><td>13.25 ± 3.29</td></tr>
-    <tr><td>4-2</td><td>0</td><td>0.01 ± 0.15</td><td>87.76</td><td>10.65</td><td>15.17 ± 1.64</td><td>14.11 ± 2.53</td></tr>
-    <tr><td>4-3</td><td>0</td><td>0.00 ± 0.15</td><td>76.65</td><td>4.70</td><td>11.77 ± 2.88</td><td>10.68 ± 3.27</td></tr>
-    <tr><td>4-4</td><td>0</td><td>0.00 ± 0.15</td><td>76.39</td><td>4.77</td><td>11.11 ± 3.51</td><td>9.55 ± 4.26</td></tr>
-    <tr><td>4-4</td><td>-5 to 5</td><td>0.00 ± 0.15</td><td>76.82</td><td>5.19</td><td>11.95 ± 3.52</td><td>10.75 ± 3.99</td></tr>
-    <tr><td><b>Average</b></td><td><b>0</b></td><td><b>0.00 ± 0.14</b></td><td><b>80.75</b></td><td><b>7.09</b></td><td><b>13.08 ± 1.95</b></td><td><b>11.90 ± 2.14</b></td></tr>
-  </tbody>
-</table>
-
-For TRACE, accuracy differs a lot between subjects (8 subjects, 144 windows each per split). The per-subject range is 67.4 to 91.7%
-on 4-1, 77.1 to 97.2% on 4-2, 61.1 to 88.9% on 4-3 and 61.1 to 90.3% on 4-4.
-
-### Encoder AAD accuracy decides the Extractor AAD ceiling
-
-AAD accuracy (%) on KUL, 5 s windows, for the stage-1 encoder of each split (`joint_KUL_SPARR_encoder_4-{1,2,3,4}mix`,
-cosine rule on the audio, `eval_best_w5s`) and the TRACE extractor built on it (`tempFiLMfus`, `eval_best`). Both are
-scored on the same 1152 windows per split (5 s hop). ± is the sample std across (subject, trial) recordings (16 per split, 72
-windows each); the average row takes it over all 64 recordings.
-
-<table>
-  <thead>
-    <tr><th rowspan="2">Split</th><th colspan="2">Val</th><th colspan="2">Test</th></tr>
-    <tr><th>Encoder</th><th>Extractor</th><th>Encoder</th><th>Extractor</th></tr>
-  </thead>
-  <tbody>
-    <tr><td>4-1</td><td>78.3</td><td>77.1</td><td>81.1</td><td>82.2</td></tr>
-    <tr><td>4-2</td><td>75.2</td><td>76.2</td><td>84.5</td><td>87.8</td></tr>
-    <tr><td>4-3</td><td>75.9</td><td>79.8</td><td>78.5</td><td>76.6</td></tr>
-    <tr><td>4-4</td><td>76.0</td><td>72.7</td><td>78.0</td><td>76.4</td></tr>
-    <tr><td><b>Average</b></td><td><b>76.3</b></td><td><b>76.4</b></td><td><b>80.5</b></td><td><b>80.8</b></td></tr>
-  </tbody>
-</table>
-
-On test, the extractor stays within 3.3 points of its encoder on every split. It is not a strict upper bound: the
-extractor is higher than the encoder in some cells. This is an observation over four splits with one run each.
-
-### Speaker pair per KUL split
-
-Trials *i* and *i + 4* use the same story part with the attended track swapped. SI-SDR is TRACE's mean over correctly
-decoded test windows (from the split comparison above). Speaker ids follow the KUL speaker mapping of our FHVAE code and
-were not checked against the dataset documentation.
-
-| Split (test trials) | Story part | Track 1 speaker (attended in trial *i*) | Track 2 speaker (attended in trial *i + 4*) | Extractor SI-SDR, correct windows (test) |
-|---|---|---|---|---|
-| 4-1 (1, 5) | 1 | spk-01 | spk-02 | 14.3 dB |
-| 4-2 (2, 6) | 2 | spk-01 | spk-02 | 15.2 dB |
-| 4-3 (3, 7) | 3 | spk-00 | spk-02 | 11.8 dB |
-| 4-4 (4, 8) | 4 | spk-00 | spk-02 | 11.1 dB |
-
-The splits that pair spk-02 with spk-00 (4-3, 4-4) score about 3 dB lower. This is an association, not a demonstrated
-cause: in KUL the speaker pair and the story part change together, so their effects cannot be separated here.
-
-### 3. Specificity with the pair gate
-
-
-
-**Ungated** (dummy):
-
-<p align="center"><img src="docs/figures/dummy_scatter_ungated.png" width="1000" alt="Ungated scatter, dummy"></p>
-
-**Gated** (dummy):
-
-<p align="center"><img src="docs/figures/dummy_scatter_gated.png" width="1000" alt="Gated scatter, dummy"></p>
-
+Test split: [ungated](docs/figures/tse_ungated_scatter_test_controls.png), [gated](docs/figures/tse_gated_scatter_test_controls.png).
+Without the gate the wrong-speaker windows sit at about −22 dB and the right ones at about +13 dB, also for zero and
+noise EEG. With the gate, the zero and noise outputs collapse to about 0 dB, and a share of the real-EEG windows (about
+20 %) is pulled towards 0 dB as well.
